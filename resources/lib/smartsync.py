@@ -115,7 +115,9 @@ def _subtitle_points(subs):
     events = getattr(subs, 'events', [])
     for index, event in enumerate(events):
         text = _normalize_text(getattr(event, 'text', ''))
-        if not text:
+        # Some translated SRTs use hundreds of ellipses as placeholders.
+        # Keep them in the file but never use them as dialogue anchors.
+        if not any(character.isalnum() for character in text):
             continue
         start = int(max(0, getattr(event, 'start', 0)))
         end = int(max(start + 1, getattr(event, 'end', start + 1)))
@@ -952,12 +954,37 @@ def sync_local(reference_subs, target_subs, enable_frame_rate_correction=True, p
         knots = _find_cut_knots(reference_points, target_points, global_offset, progress_callback, cancel_event)
         if knots is None:
             knots = _build_offset_knots(reference_points, target_points, global_offset, progress_callback, cancel_event)
+    # A translated track may split dialogue differently. Compare the measured
+    # fixed shift with the window-based fit before letting scene offsets vary.
+    if not stable and len(knots) > 1:
+        prefix = _opening_cues_before_reference(reference_points, target_points, global_offset)
+        shifted = [dict(point, start=point['start'] + global_offset, end=point['end'] + global_offset)
+                   for point in target_points if point['id'] not in prefix]
+        fixed = _section_alignment(reference_points, shifted)
+        if fixed['verified'] and fixed['score'] >= raw_sections['score'] + 0.04:
+            warped = [dict(point, start=point['start'] + _offset_at_time(knots, point['start']),
+                           end=point['end'] + _offset_at_time(knots, point['start'])) for point in target_points]
+            if fixed['score'] >= _section_alignment(reference_points, warped)['score']:
+                knots = [{'time': 0, 'offset': global_offset, 'count': len(target_points)}]
+                removed_cues = prefix
     synced_subs = _apply_knots(working_target_subs, knots, progress_callback, cancel_event)
     if removed_cues:
+        # Include punctuation-only events within the confirmed recap prefix.
+        last_removed = max(removed_cues)
+        removed_cues.update(i for i, event in enumerate(working_target_subs.events[:last_removed])
+                            if event.end + global_offset <= reference_points[0]['start'])
         synced_subs.events = [event for index, event in enumerate(synced_subs.events)
                               if index not in removed_cues]
     _report_progress(progress_callback, 'check', 0, 1, cancel_event)
     synced_points = _subtitle_points(synced_subs)
+    # Some SRTs interleave an almost empty second track with the translation.
+    # Once synchronized those placeholder events can obscure actual dialogue.
+    if prefer_simple_alignment:
+        placeholders = [i for i, event in enumerate(synced_subs.events)
+                        if _normalize_text(event.text).strip(' .\u2026') == '']
+        if len(placeholders) >= max(20, 0.05 * len(synced_subs.events)):
+            placeholder_ids = set(placeholders)
+            synced_subs.events = [e for i, e in enumerate(synced_subs.events) if i not in placeholder_ids]
     metrics = _evaluate_alignment(reference_points, synced_points)
     reference_dialogue = {point['text'] for point in reference_points if len(point['text']) >= 20}
     target_dialogue = {point['text'] for point in raw_points if len(point['text']) >= 20}
@@ -990,6 +1017,166 @@ def sync_local(reference_subs, target_subs, enable_frame_rate_correction=True, p
         'low_confidence': low_confidence,
     })
     return metrics
+
+
+def build_ai_samples(subs, max_items=70):
+    points = _subtitle_points(subs)
+    sampled = _sample_points(points, max_items)
+    payload = []
+    for point in sampled:
+        payload.append({
+            'id': int(point['id']),
+            'start_ms': int(point['start']),
+            'text': point['text'][:140],
+        })
+    return payload
+
+
+def sync_from_anchor_pairs(reference_subs, target_subs, anchor_pairs, progress_callback=None, cancel_event=None):
+    _report_progress(progress_callback, 'ai_adjust', 0, 1, cancel_event)
+    reference_points = _subtitle_points(reference_subs)
+    target_points = _subtitle_points(target_subs)
+    reference_lookup, _, _ = _point_lookup(reference_points)
+    target_lookup, _, _ = _point_lookup(target_points)
+
+    anchor_knots = []
+    used_reference_ids = set()
+    used_target_ids = set()
+    previous_reference_start = None
+    previous_target_start = None
+    for pair in anchor_pairs:
+        try:
+            reference_id = int(pair.get('reference_id'))
+            target_id = int(pair.get('target_id'))
+        except Exception:
+            continue
+
+        reference_point = reference_lookup.get(reference_id)
+        target_point = target_lookup.get(target_id)
+        if reference_point is None or target_point is None:
+            continue
+
+        if reference_id in used_reference_ids or target_id in used_target_ids:
+            raise RuntimeError('AI alignment reused a subtitle cue.')
+        if (previous_reference_start is not None and
+                (reference_point['start'] <= previous_reference_start or
+                 target_point['start'] <= previous_target_start)):
+            raise RuntimeError('AI alignment anchors are out of timeline order.')
+        used_reference_ids.add(reference_id)
+        used_target_ids.add(target_id)
+        previous_reference_start = reference_point['start']
+        previous_target_start = target_point['start']
+
+        anchor_knots.append({
+            'time': float(target_point['start']),
+            'offset': float(reference_point['start'] - target_point['start']),
+            'count': 1,
+        })
+
+    if len(anchor_knots) < 3:
+        raise RuntimeError('AI alignment needs at least three valid anchor pairs.')
+
+    anchor_knots.sort(key=lambda knot: knot['time'])
+
+    deduped = []
+    for knot in anchor_knots:
+        if not deduped or int(deduped[-1]['time']) != int(knot['time']):
+            deduped.append(knot)
+        else:
+            merged_offset = _median([deduped[-1]['offset'], knot['offset']])
+            deduped[-1]['offset'] = merged_offset
+            deduped[-1]['count'] += 1
+
+    synced_subs = _apply_knots(target_subs, deduped, progress_callback, cancel_event, stage='ai_adjust')
+    _report_progress(progress_callback, 'ai_check', 0, 1, cancel_event)
+    synced_points = _subtitle_points(synced_subs)
+    metrics = _evaluate_alignment(reference_points, synced_points)
+    knot_quality = _knot_instability(deduped)
+    _report_progress(progress_callback, 'ai_check', 1, 1, cancel_event)
+    metrics.update({
+        'method': 'ai_anchor',
+        'estimated_global_offset_ms': int(round(_median([k['offset'] for k in deduped]))),
+        'knots': [{'time': int(round(k['time'])), 'offset': int(round(k['offset'])), 'count': int(k['count'])} for k in deduped],
+        'knot_max_jump_ms': knot_quality['max_jump_ms'],
+        'knot_span_ms': knot_quality['span_ms'],
+        'synced_subs': synced_subs,
+        'low_confidence': (metrics['confidence'] < LOW_CONFIDENCE_THRESHOLD or
+                           metrics['p90_error_ms'] >= LOCAL_SYNC_P90_LOW_CONFIDENCE_MS or
+                           knot_quality['unstable']),
+    })
+    return metrics
+
+
+def sync_local_sampled_reference(reference_subs, target_subs, sample_windows_ms,
+                                 enable_frame_rate_correction=True, progress_callback=None, cancel_event=None,
+                                 prefer_simple_alignment=True):
+    """Align using matching time windows, then apply the measured knots to the full target.
+
+    Embedded movie subtitles are demuxed in short windows for speed. The target
+    is sampled at those same times for analysis; the resulting transform is then
+    applied to every target cue so the saved output remains complete.
+    """
+    windows = []
+    for window in sample_windows_ms or []:
+        try:
+            start, end = int(window[0]), int(window[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if end > start:
+            windows.append((start, end))
+    if not windows:
+        return sync_local(
+            reference_subs, target_subs,
+            enable_frame_rate_correction=enable_frame_rate_correction,
+            progress_callback=progress_callback, cancel_event=cancel_event,
+            prefer_simple_alignment=prefer_simple_alignment,
+        )
+
+    sampled_target = copy.deepcopy(target_subs)
+    sampled_target.events = [
+        event for event in sampled_target.events
+        if any(event.end > start and event.start < end for start, end in windows)
+    ]
+    if len(_subtitle_points(reference_subs)) < 8 or len(_subtitle_points(sampled_target)) < 8:
+        return sync_local(
+            reference_subs, sampled_target,
+            enable_frame_rate_correction=enable_frame_rate_correction,
+            progress_callback=progress_callback, cancel_event=cancel_event,
+            prefer_simple_alignment=prefer_simple_alignment,
+        )
+
+    result = sync_local(
+        reference_subs, sampled_target,
+        enable_frame_rate_correction=enable_frame_rate_correction,
+        progress_callback=progress_callback, cancel_event=cancel_event,
+        prefer_simple_alignment=prefer_simple_alignment,
+    )
+    knots = result.get('knots') or []
+    if not knots:
+        result['sampled_target_cues'] = len(sampled_target.events)
+        return result
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelled()
+    full_target = target_subs
+    if result.get('fps_applied'):
+        full_target = _scale_subtitle_timings(target_subs, 1.0 / float(result.get('fps_ratio', 1.0)))
+    synced_full = _apply_knots(full_target, knots, progress_callback, cancel_event, stage='apply_full')
+
+    if result.get('trimmed_opening_cues'):
+        reference_points = _subtitle_points(reference_subs)
+        full_points = _subtitle_points(full_target)
+        removed = _opening_cues_before_reference(
+            reference_points, full_points, result.get('estimated_global_offset_ms', 0)
+        )
+        if removed:
+            synced_full.events = [event for index, event in enumerate(synced_full.events) if index not in removed]
+        result['trimmed_opening_cues'] = len(removed)
+
+    result['synced_subs'] = synced_full
+    result['sampled_reference'] = True
+    result['sampled_target_cues'] = len(sampled_target.events)
+    return result
 
 
 def build_ai_samples(subs, max_items=70):

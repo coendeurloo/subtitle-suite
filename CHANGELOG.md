@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.9.28 — 2026-12-10
+
+- I Feel Lucky now uses an English subtitle inside the video as its timing reference. It skips the timing check question for that embedded track.
+- Large movies are faster to process. Subtitle Suite reads a few short samples from across the movie instead of extracting the full embedded subtitle first, then applies the timing correction to the complete subtitle.
+- If an embedded English track is found but cannot be read, I Feel Lucky no longer silently switches to a downloaded English subtitle.
+- Subtitle Suite can remember and restore the subtitle choice for a video when you open it again.
+
+
 ## 2.9.27 — 2026-11-11
 
 - **I Feel Lucky is quicker.** It checks subtitles you already have, skips the long scan when a track clearly lines up, and remembers combinations that worked. It checks again if the video or any of the subtitle files change.

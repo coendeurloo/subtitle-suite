@@ -51,6 +51,16 @@
         <textcolor>FFB7C8D0</textcolor>
       </control>
 
+      <control type="label" id="1004">
+        <left>26</left>
+        <top>56</top>
+        <width>1648</width>
+        <height>28</height>
+        <font>font10</font>
+        <textcolor>FFE6F4F8</textcolor>
+        <scroll>true</scroll>
+      </control>
+
       <control type="label" id="1003">
         <left>1010</left>
         <top>102</top>
@@ -64,60 +74,18 @@
       <control type="image">
         <left>20</left>
         <top>142</top>
-        <width>1298</width>
+        <width>1660</width>
         <height>764</height>
         <texture colordiffuse="FF0D141A">pixel.png</texture>
       </control>
 
-      <control type="image">
-        <left>20</left>
-        <top>142</top>
-        <width>270</width>
-        <height>764</height>
-        <texture colordiffuse="FF111A21">pixel.png</texture>
-      </control>
-
-      <control type="label">
-        <left>42</left>
-        <top>166</top>
-        <width>220</width>
-        <height>32</height>
-        <font>font12</font>
-        <textcolor>FF36C2E8</textcolor>
-        <label>Services</label>
-      </control>
-
-      <control type="image">
-        <left>36</left>
-        <top>210</top>
-        <width>238</width>
-        <height>62</height>
-        <texture colordiffuse="FF1D5E73">pixel.png</texture>
-      </control>
-
-      <control type="label">
-        <left>52</left>
-        <top>226</top>
-        <width>210</width>
-        <height>30</height>
-        <font>font10</font>
-        <textcolor>FF21F8B5</textcolor>
-        <label>Subtitle Suite</label>
-      </control>
-
-      <control type="image">
-        <left>1332</left>
-        <top>142</top>
-        <width>348</width>
-        <height>764</height>
-        <texture colordiffuse="FF101921">pixel.png</texture>
-      </control>
-
       <control type="button" id="9000">
-        <left>1356</left>
-        <top>170</top>
-        <width>300</width>
-        <height>76</height>
+        <left>1460</left>
+        <top>16</top>
+        <width>214</width>
+        <height>48</height>
+        <onleft>1200</onleft>
+        <ondown>1200</ondown>
         <font>font12</font>
         <textcolor>FFFFFFFF</textcolor>
         <focusedcolor>FFFFFFFF</focusedcolor>
@@ -127,9 +95,9 @@
       </control>
 
       <control type="list" id="1200">
-        <left>300</left>
+        <left>26</left>
         <top>150</top>
-        <width>1000</width>
+        <width>1630</width>
         <height>748</height>
         <onup>1200</onup>
         <ondown>1200</ondown>
@@ -157,7 +125,7 @@
           <control type="label">
             <left>86</left>
             <top>10</top>
-            <width>540</width>
+            <width>1150</width>
             <height>30</height>
             <font>font10</font>
             <textcolor>FFE0E6EA</textcolor>
@@ -175,14 +143,14 @@
           <control type="label">
             <left>86</left>
             <top>64</top>
-            <width>560</width>
+            <width>1170</width>
             <height>24</height>
             <font>font9</font>
-            <textcolor>FF6F7A81</textcolor>
+            <textcolor>FFAFBEC7</textcolor>
             <label>$INFO[ListItem.Property(extra_line)]</label>
           </control>
           <control type="label">
-            <left>650</left>
+            <left>1270</left>
             <top>38</top>
             <width>116</width>
             <height>28</height>
@@ -192,7 +160,7 @@
             <label>$INFO[ListItem.Property(stars_line)]</label>
           </control>
           <control type="image">
-            <left>772</left>
+            <left>1402</left>
             <top>22</top>
             <width>36</width>
             <height>36</height>
@@ -200,7 +168,7 @@
             <aspectratio align="center">keep</aspectratio>
           </control>
           <control type="label">
-            <left>814</left>
+            <left>1444</left>
             <top>28</top>
             <width>176</width>
             <height>30</height>
@@ -213,7 +181,7 @@
           <control type="image">
             <left>0</left>
             <top>0</top>
-            <width>1000</width>
+            <width>1630</width>
             <height>104</height>
             <texture colordiffuse="FF1C5F73">pixel.png</texture>
           </control>
@@ -238,7 +206,7 @@
           <control type="label">
             <left>86</left>
             <top>10</top>
-            <width>540</width>
+            <width>1150</width>
             <height>30</height>
             <font>font10</font>
             <textcolor>FFFFFFFF</textcolor>
@@ -256,14 +224,14 @@
           <control type="label">
             <left>86</left>
             <top>64</top>
-            <width>560</width>
+            <width>1170</width>
             <height>24</height>
             <font>font9</font>
-            <textcolor>FF9CB8C3</textcolor>
+            <textcolor>FFD1E5EC</textcolor>
             <label>$INFO[ListItem.Property(extra_line)]</label>
           </control>
           <control type="label">
-            <left>650</left>
+            <left>1270</left>
             <top>38</top>
             <width>116</width>
             <height>28</height>
@@ -273,7 +241,7 @@
             <label>$INFO[ListItem.Property(stars_line)]</label>
           </control>
           <control type="image">
-            <left>772</left>
+            <left>1402</left>
             <top>22</top>
             <width>36</width>
             <height>36</height>
@@ -281,7 +249,7 @@
             <aspectratio align="center">keep</aspectratio>
           </control>
           <control type="label">
-            <left>814</left>
+            <left>1444</left>
             <top>28</top>
             <width>176</width>
             <height>30</height>
@@ -293,7 +261,7 @@
       </control>
 
       <control type="scrollbar" id="1201">
-        <left>1306</left>
+        <left>1662</left>
         <top>150</top>
         <width>10</width>
         <height>748</height>

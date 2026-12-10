@@ -6,6 +6,7 @@ import sys
 import json
 import hashlib
 import difflib
+from functools import lru_cache
 import time
 INTERPRETER_STARTED_AT = time.monotonic()
 import zipfile
@@ -67,6 +68,7 @@ from resources.lib.languages import (
   LANGUAGE_CODE_ALIASES,
   KNOWN_LANGUAGE_CODES as KNOWN_SUBTITLE_LANGUAGE_CODES,
 )
+from resources.lib import playback_choice
 from resources.lib.subtitle_search import clean_filename_title, hash_video_blocks, search_cache_key
 from resources.lib.file_safety import copy_and_replace_atomically, same_directory_temp_path
 from resources.lib.background_jobs import CancellableJob, JobCancelled
@@ -84,6 +86,7 @@ from resources.lib.subtitle_pair_picker import subtitle_matches_video, build_sub
 DOWNLOAD_PROVIDER_WARNING_SHOWN = {}
 DOWNLOAD_PROVIDER_RUNTIME_DISABLED = {}
 OPENAI_RESPONSE_FORMAT_SUPPORTED = None
+ACTIVE_LUCKY_REQUEST = None
 LUCKY_FLOW_ACTIVE = False
 TIMING_LOGGING_ENABLED = None
 FIRST_MENU_ITEM_REPORTED = False
@@ -465,9 +468,17 @@ def _apply_subtitle_to_player_now(subtitle_path):
 def _activate_subtitle_for_playback(subtitle_path, register_download_item=True):
   # Kodi's subtitle dialog activates the result when the plugin request ends.
   # A direct action has no download callback and must load the file itself.
-  if register_download_item and int(sys.argv[1]) >= 0 and Download(subtitle_path):
-    return True
-  return _apply_subtitle_to_player_now(subtitle_path)
+  loaded = register_download_item and int(sys.argv[1]) >= 0 and Download(subtitle_path)
+  if not loaded:
+    loaded = _apply_subtitle_to_player_now(subtitle_path)
+  if loaded:
+    try:
+      video = _current_video_file_path()
+      if video and xbmc.Player().getPlayingFile() == video:
+        playback_choice.remember(__profile__, video, subtitle_path, ACTIVE_LUCKY_REQUEST)
+    except Exception as exc:
+      _log('could not remember playback subtitles: %s' % exc, LOG_WARNING)
+  return loaded
 
 def _equal_text(setting_value, message_id):
   return setting_value == str(message_id) or setting_value == __language__(message_id)
@@ -1538,7 +1549,9 @@ def _get_charset_normalizer_from_bytes():
 
 def _detect_text_encoding(local_subtitle_path):
   try:
-    raw_data = _get_action_video_context().read_subtitle_sample(local_subtitle_path, ENCODING_SAMPLE_BYTES)
+    raw_data = _get_action_video_context().read_subtitle_sample(
+      local_subtitle_path, ENCODING_SAMPLE_BYTES, binary=True
+    )
     if not raw_data:
       raise RuntimeError('subtitle encoding sample is empty')
     encoding = None
@@ -2365,16 +2378,26 @@ def _run_smart_sync_job(operation, progress=None, minimum_percent=2):
     raise
 
 
+def _embedded_reference_windows(reference_path):
+  try:
+    from resources.lib.embedded_subtitles import get_reference_windows
+    return get_reference_windows(reference_path)
+  except Exception:
+    return []
+
+
 def _run_smart_sync_local(reference_path, target_path, progress=None, prefer_simple_alignment=False):
+  sample_windows = _embedded_reference_windows(reference_path)
   return _run_smart_sync_job(
     lambda report, cancel_event: _run_smart_sync_local_work(
-      reference_path, target_path, report, cancel_event, prefer_simple_alignment
+      reference_path, target_path, report, cancel_event, prefer_simple_alignment, sample_windows
     ),
     progress,
   )
 
 
-def _run_smart_sync_local_work(reference_path, target_path, report, cancel_event, prefer_simple_alignment=False):
+def _run_smart_sync_local_work(reference_path, target_path, report, cancel_event, prefer_simple_alignment=False,
+                               sample_windows=None):
   reference_subs = None
   target_subs = None
   reference_local = ''
@@ -2389,14 +2412,19 @@ def _run_smart_sync_local_work(reference_path, target_path, report, cancel_event
       raise JobCancelled()
     target_subs, target_local = _load_subtitle_for_processing(target_path)
     report('prepare', 1, 1)
-    result = smartsync.sync_local(
-      reference_subs,
-      target_subs,
-      enable_frame_rate_correction=_is_smart_sync_frame_rate_correction_enabled(),
-      progress_callback=report,
-      cancel_event=cancel_event,
-      prefer_simple_alignment=prefer_simple_alignment
-    )
+    sync_arguments = {
+      'enable_frame_rate_correction': _is_smart_sync_frame_rate_correction_enabled(),
+      'progress_callback': report,
+      'cancel_event': cancel_event,
+      'prefer_simple_alignment': prefer_simple_alignment,
+    }
+    if sample_windows:
+      _log('smart sync using sampled embedded reference: windows=%s target=%s' % (len(sample_windows), target_path), LOG_INFO)
+      result = smartsync.sync_local_sampled_reference(
+        reference_subs, target_subs, sample_windows, **sync_arguments
+      )
+    else:
+      result = smartsync.sync_local(reference_subs, target_subs, **sync_arguments)
     _log_timing(
       'smartsync_fps_detection',
       time.monotonic() - (float(result.get('fps_detection_ms', 0)) / 1000.0),
@@ -3529,7 +3557,7 @@ def _build_download_context(video_dir, video_basename):
   }
 
 def _tokenize_release(text):
-  tokens = re.findall(r'[a-z0-9]+', _as_text(text).lower())
+  tokens = re.findall(r'[^\W_]+', _as_text(text).casefold())
   filtered = []
   for token in tokens:
     if len(token) <= 1:
@@ -3710,13 +3738,16 @@ def _release_title_tokens(token_set):
     title_tokens.append(token)
   return sorted(title_tokens)
 
+@lru_cache(maxsize=512)
 def _build_release_signature(text):
+  # Release names recur across providers and retries. Callers only read these values.
   raw_tokens = re.findall(r'[a-z0-9]+', _as_text(text).lower())
   token_set = set([_normalize_release_token(token) for token in raw_tokens if token])
   season, episode = _extract_season_episode(text)
   signature = {
     'tokens': token_set,
-    'title_tokens': _release_title_tokens(token_set),
+    # Episode titles and encoder tags are not part of the series/movie identity.
+    'title_tokens': sorted(set(re.findall(r'[^\W_]+', clean_filename_title(text).casefold()))),
     'source': _detect_source_group(token_set),
     'resolution': _detect_resolution(token_set),
     'codec': _detect_codec(token_set),
@@ -3725,8 +3756,37 @@ def _build_release_signature(text):
     'year': _extract_release_year(text),
     'season': season,
     'episode': episode,
+    'group': _release_group(text),
+    'edition': _release_edition(text),
   }
   return signature
+
+def _release_group(text):
+  value = re.sub(r'\.(?:mkv|mp4|avi|srt|ass|ssa)$', '', _as_text(text), flags=re.I)
+  value = re.sub(r'\.(?:en|eng|nl|dut|ru|rus)$', '', value, flags=re.I)
+  match = re.search(r'\S-([a-z0-9]+)(?:\[[^\]]*\])?$', value, re.I)
+  if not match:
+    return ''
+  group = match.group(1).lower()
+  tokens = {group}
+  if (_detect_resolution(tokens) or _detect_source_group(tokens) or _detect_codec(tokens) or
+      _detect_hdr_profile(tokens) or group in RELEASE_AUDIO_TOKENS or group in ('dl', 'rip')):
+    return ''
+  return group
+
+def _release_edition(text):
+  value = _as_text(text).lower()
+  boundary = re.search(r'\bs\d{1,3}[ ._-]?e\d{1,3}\b|\b\d{1,2}x\d{1,3}\b|\b(?:19|20)\d{2}\b', value)
+  if not boundary:
+    return ()
+  value = value[boundary.end():]
+  editions = []
+  for edition, pattern in (
+      ('extended', r'\bextended\b'), ('uncut', r'\buncut\b'), ('unrated', r'\bunrated\b'),
+      ('directors-cut', r'\bdirector[\W_]*s?[\W_]*cut\b'), ('theatrical', r'\btheatrical\b')):
+    if re.search(pattern, value):
+      editions.append(edition)
+  return tuple(editions)
 
 def _evaluate_download_sync_likelihood(video_basename, release_name, result):
   # Heuristic scoring inspired by a4kSubtitles matching ideas, re-implemented for this addon.
@@ -3742,8 +3802,10 @@ def _evaluate_download_sync_likelihood(video_basename, release_name, result):
   video_title_tokens = set(video_signature.get('title_tokens', []))
   release_title_tokens = set(release_signature.get('title_tokens', []))
   title_overlap_count = len(video_title_tokens.intersection(release_title_tokens))
-  score = int(round(0.45 * similarity_score))
+  title_similarity = _release_similarity_score(clean_filename_title(video_basename), clean_filename_title(release_name))
+  score = int(round(0.35 * title_similarity))
   hard_conflict = False
+  identity_conflict = False
   title_strict_ok = True
 
   if video_signature['season'] and release_signature['season']:
@@ -3752,48 +3814,57 @@ def _evaluate_download_sync_likelihood(video_basename, release_name, result):
     else:
       score -= 22
       hard_conflict = True
+      identity_conflict = True
   if video_signature['episode'] and release_signature['episode']:
     if video_signature['episode'] == release_signature['episode']:
       score += 22
     else:
       score -= 35
       hard_conflict = True
+      identity_conflict = True
 
   if video_signature['year'] and release_signature['year']:
     if video_signature['year'] == release_signature['year']:
       score += 10
     else:
       score -= 14
+      hard_conflict = True
+      identity_conflict = True
 
   if video_signature['source'] and release_signature['source']:
     if video_signature['source'] == release_signature['source']:
       score += 18
     else:
       score -= 20
-      if similarity_score < 70:
-        hard_conflict = True
+      hard_conflict = True
 
   if video_signature['resolution'] and release_signature['resolution']:
     if video_signature['resolution'] == release_signature['resolution']:
-      score += 14
-    else:
-      score -= 10
+      score += 2
 
   if video_signature['codec'] and release_signature['codec']:
     if video_signature['codec'] == release_signature['codec']:
-      score += 8
-    else:
-      score -= 6
+      score += 1
 
   if video_signature['hdr'] and release_signature['hdr']:
     if video_signature['hdr'] == release_signature['hdr']:
-      score += 6
-    else:
-      score -= 4
+      score += 1
 
   audio_overlap = len(video_signature['audio'].intersection(release_signature['audio']))
   if audio_overlap > 0:
-    score += min(6, audio_overlap * 2)
+    score += 1
+
+  group_match = bool(video_signature['group'] and video_signature['group'] == release_signature['group'])
+  if group_match:
+    score += 12
+  elif video_signature['group'] and release_signature['group']:
+    score -= 4
+  edition_conflict = video_signature['edition'] != release_signature['edition']
+  if edition_conflict:
+    score -= 30
+    hard_conflict = True
+  if provider_tier == 'exact':
+    score += 10
 
   if len(video_signature['title_tokens']) > 0 and len(release_signature['title_tokens']) > 0:
     title_ratio = difflib.SequenceMatcher(
@@ -3828,15 +3899,13 @@ def _evaluate_download_sync_likelihood(video_basename, release_name, result):
   if score > 100:
     score = 100
 
-  if provider_tier == 'exact':
+  if result.get('hash_match'):
     tier = 'exact'
     score = max(score, 95)
     # A verified file match is stronger evidence than release-name guesses.
-    if result.get('hash_match'):
-      hard_conflict = False
-      title_strict_ok = True
-  elif score >= 88 and similarity_score >= 65 and not hard_conflict and title_strict_ok:
-    tier = 'exact'
+    hard_conflict = False
+    identity_conflict = False
+    title_strict_ok = True
   elif score >= 60 and not hard_conflict and title_strict_ok:
     tier = 'likely'
   else:
@@ -3845,10 +3914,30 @@ def _evaluate_download_sync_likelihood(video_basename, release_name, result):
   if provider_tier == 'likely' and tier == 'unknown' and score >= 45 and not hard_conflict and title_strict_ok:
     tier = 'likely'
 
+  if result.get('hash_match'):
+    reason = 'File match; timing not verified yet.'
+  elif identity_conflict:
+    reason = 'Different episode or year.'
+  elif edition_conflict:
+    reason = 'Different or unspecified cut.'
+  elif video_signature['source'] and release_signature['source'] and video_signature['source'] != release_signature['source']:
+    reason = 'Different source; timing may differ.'
+  elif not title_strict_ok:
+    reason = 'Title does not match reliably.'
+  elif group_match:
+    reason = 'Same release group; timing unverified.'
+  elif tier == 'likely':
+    reason = 'Release details match; timing unverified.'
+  else:
+    reason = 'Too few release details to predict sync.'
+
   return {
     'tier': tier,
     'score': score,
     'hard_conflict': hard_conflict,
+    'identity_conflict': identity_conflict,
+    'release_group_match': group_match,
+    'reason': reason,
     'title_overlap': title_overlap_count,
     'title_strict_ok': title_strict_ok,
     'similarity_score': similarity_score,
@@ -3877,6 +3966,7 @@ def _download_candidate_sort_key(item):
     -tier_rank,
     -tier_score,
     -sync_score,
+    -int(bool(item.get('release_group_match'))),
     int(bool(item.get('ai_translated') or item.get('machine_translated'))),
     -int(bool(item.get('from_trusted'))),
     -int(item.get('rank_score', 0)),
@@ -3891,9 +3981,13 @@ def _rank_download_results(video_basename, language_code, results):
   for result in results:
     language = _canonicalize_language_code(result.get('language', ''))
     language_score = 100 if language == target_language else 0
-    similarity_score = _release_similarity_score(video_basename, result.get('release_name', ''))
+    if target_language and language and language != target_language:
+      continue
     provider_score = int(result.get('provider_score') or 0)
     sync_eval = _evaluate_download_sync_likelihood(video_basename, result.get('release_name', ''), result)
+    if sync_eval.get('identity_conflict'):
+      continue
+    similarity_score = sync_eval['similarity_score']
     unknown_eval = _unknown_match_likelihood_score(video_basename, result.get('release_name', ''), similarity_score=similarity_score)
     hearing_penalty = 8 if result.get('hearing_impaired') else 0
     rank_score = int((0.30 * similarity_score) + (0.25 * language_score) + (0.15 * provider_score) + (0.30 * sync_eval.get('score', 0))) - hearing_penalty
@@ -3903,6 +3997,9 @@ def _rank_download_results(video_basename, language_code, results):
     result['sync_tier'] = sync_eval.get('tier', 'unknown')
     result['sync_tier_rank'] = SYNC_TIER_PRIORITY.get(result['sync_tier'], 0)
     result['hard_conflict'] = bool(sync_eval.get('hard_conflict'))
+    result['identity_conflict'] = bool(sync_eval.get('identity_conflict'))
+    result['release_group_match'] = bool(sync_eval.get('release_group_match'))
+    result['sync_reason'] = sync_eval.get('reason', '')
     result['unknown_match_likelihood'] = int(unknown_eval.get('score', 0))
     result['unknown_title_overlap'] = int(unknown_eval.get('title_overlap', 0))
     ranked.append(result)
@@ -4064,17 +4161,6 @@ def _sync_tier_text(sync_tier):
     return 'LIKELY'
   return __language__(33305)
 
-def _window_language_line(language_name, language_code):
-  label = _as_text(language_name).strip()
-  if label and len(label) <= 7:
-    return label
-  code = _canonicalize_language_code(language_code) or _as_text(language_code).strip().lower()
-  if code:
-    return code.upper()
-  if label:
-    return label[:7]
-  return 'N/A'
-
 def _compact_release_traits_label(release_name):
   traits = _release_traits_label(release_name)
   if not traits:
@@ -4098,7 +4184,7 @@ def _build_download_window_listitem(result):
   sync_line = _sync_tier_window_label(sync_tier)
   hi_line = ' [COLOR gold]HI[/COLOR]' if result.get('hearing_impaired') else ''
   extra_line_override = _as_text(result.get('display_extra_line', '')).strip()
-  extra_line = extra_line_override if extra_line_override else _compact_release_traits_label(release_name)
+  extra_line = extra_line_override or result.get('sync_reason') or _compact_release_traits_label(release_name)
   flag_icon = _download_flag_icon_path(language_code)
   sync_icon = _download_sync_icon_path(sync_tier)
 
@@ -4111,7 +4197,7 @@ def _build_download_window_listitem(result):
   item.setProperty('provider_line', '%s%s' % (provider_line, hi_line))
   item.setProperty('stars_line', stars_line)
   item.setProperty('sync_line', sync_line)
-  item.setProperty('language_line', _window_language_line(language_name, language_code))
+  item.setProperty('language_line', language_code.upper())
   item.setProperty('extra_line', extra_line)
   item.setProperty('flag_icon', flag_icon)
   item.setProperty('sync_icon', sync_icon)
@@ -4131,26 +4217,27 @@ def _build_download_window_listitem(result):
     pass
   return item
 
-def _select_download_result_dialog_select(results, language_label):
+def _select_download_result_dialog_select(results, language_label, reason=''):
   option_labels = []
   option_items = []
   for item in results:
     option_labels.append(_download_result_browser_label2(item))
     option_items.append(_build_download_browser_listitem(item))
 
+  heading = reason or (__language__(33178) % language_label)
   try:
-    return __msg_box__.select(__language__(33178) % (language_label), option_items, useDetails=True)
+    return __msg_box__.select(heading, option_items, useDetails=True)
   except TypeError:
     try:
-      return __msg_box__.select(__language__(33178) % (language_label), option_items)
+      return __msg_box__.select(heading, option_items)
     except Exception:
-      return __msg_box__.select(__language__(33178) % (language_label), option_labels)
+      return __msg_box__.select(heading, option_labels)
   except Exception:
-    return __msg_box__.select(__language__(33178) % (language_label), option_labels)
+    return __msg_box__.select(heading, option_labels)
 
-def _select_download_result_with_custom_window(results, language_label, video_basename):
+def _select_download_result_with_custom_window(results, language_label, video_basename, reason=''):
   if DownloadPickerDialog is None:
-    return _select_download_result_dialog_select(results, language_label)
+    return _select_download_result_dialog_select(results, language_label, reason=reason)
 
   provider_names = _configured_download_provider_names()
   providers_label = ' | '.join(provider_names)
@@ -4164,7 +4251,8 @@ def _select_download_result_with_custom_window(results, language_label, video_ba
       __cwd__,
       'default',
       '1080i',
-      heading=__language__(33178) % (language_label),
+      heading=('I Feel Lucky - %s subtitles' % language_label) if reason else (__language__(33178) % language_label),
+      explanation=reason,
       subtitle=video_basename,
       providers=providers_label,
       listitems=dialog_items
@@ -4177,7 +4265,7 @@ def _select_download_result_with_custom_window(results, language_label, video_ba
     return -1
   except Exception as exc:
     _log('custom download picker failed, falling back to default selector (%s)' % (exc), LOG_WARNING)
-    return _select_download_result_dialog_select(results, language_label)
+    return _select_download_result_dialog_select(results, language_label, reason=reason)
 
 def _build_download_result_listitem(result):
   language_code = _canonicalize_language_code(result.get('language', '')) or 'unk'
@@ -4603,6 +4691,8 @@ def _search_download_results(context, language_code, progress=None):
 
   action_context = _get_action_video_context()
   pending_jobs = []
+  search_started = time.monotonic()
+  last_progress = 0.0
 
   def _cache_key(provider):
     provider_key = _as_text(getattr(provider, 'name', 'provider')).lower()
@@ -4637,6 +4727,13 @@ def _search_download_results(context, language_code, progress=None):
     pending_jobs.append((provider, _provider_search_worker(provider, cache_key)))
 
   while pending_jobs:
+    now = time.monotonic()
+    if now - last_progress >= 0.2:
+      last_progress = now
+      heading = context.get('search_reason') or ('Searching for %s subtitles...' % _language_display_name(language_code))
+      waiting_for = ' | '.join(_as_text(getattr(provider, 'display_name', provider.name)) for provider, _ in pending_jobs)
+      _progress_update(progress, 20, heading, '%s | %ds elapsed' % (waiting_for, int(now - search_started)))
+      _keep_translation_awake()
     if _remaining_deadline_seconds(deadline_at) is not None and _remaining_deadline_seconds(deadline_at) <= 0:
       for _, job in pending_jobs:
         job.cancel()
@@ -4646,7 +4743,7 @@ def _search_download_results(context, language_code, progress=None):
       if progress is not None and progress.iscanceled():
         for _, job in pending_jobs:
           job.cancel()
-        raise RuntimeError(__language__(33072))
+        raise JobCancelled(__language__(33072))
     except RuntimeError:
       raise
     except Exception:
@@ -4759,7 +4856,7 @@ def _russian_subtitle_has_language_mismatch(raw):
   return other >= 12 and other >= 0.40 * (russian + other)
 
 
-def _write_download_payload_to_target(context, language_code, selected_result, validate_candidate=None):
+def _write_download_payload_to_target(context, language_code, selected_result, validate_candidate=None, progress=None):
   provider = selected_result.get('_provider_ref')
   if provider is None:
     provider = _resolve_provider_for_cached_result(selected_result)
@@ -4768,7 +4865,18 @@ def _write_download_payload_to_target(context, language_code, selected_result, v
 
   original_timeout = _apply_provider_deadline(provider, context.get('deadline_at'))
   try:
-    payload = provider.download(selected_result)
+    if progress is None:
+      payload = provider.download(selected_result)
+    else:
+      started = time.monotonic()
+      def poll_download():
+        _progress_update(progress, 45, 'Downloading %s subtitles...' % _as_text(language_code).upper(),
+                         '%s%ds elapsed' % ((context.get('search_reason') + ' | ') if context.get('search_reason') else '',
+                                               int(time.monotonic() - started)))
+        _keep_translation_awake()
+      poll_download()
+      job = CancellableJob(lambda cancel_event: provider.download(selected_result)).start()
+      payload = _wait_for_network_job(job, progress, __language__(33072), on_poll=poll_download)
   finally:
     _restore_provider_timeout(provider, original_timeout)
   data = payload.get('content_bytes')
@@ -4792,8 +4900,14 @@ def _write_download_payload_to_target(context, language_code, selected_result, v
   safe_video_basename = _normalize_video_basename(context.get('video_basename', ''), fallback='subtitle')
   target_path = os.path.join(context['video_dir'], '%s.%s.srt' % (safe_video_basename, target_language))
   try:
+    _progress_update(progress, 65, 'Preparing downloaded subtitles...')
+    if progress is not None and progress.iscanceled():
+      raise JobCancelled()
     if validate_candidate is not None and not validate_candidate(temp_subtitle):
       return ''
+    # A timing check owns its own dialog and can replace the download dialog.
+    if validate_candidate is None:
+      _progress_update(progress, 85, 'Saving downloaded subtitles...')
     _replace_file_with_dualsubs_backup(temp_subtitle, target_path, backup_existing=True)
     return target_path
   except JobCancelled:
@@ -4952,7 +5066,9 @@ def _download_best_result_for_language(
   progress_label='',
   deadline_at=None,
   validate_candidate=None,
-  excluded_candidates=()
+  excluded_candidates=(),
+  progress=None,
+  search_reason=''
 ):
   response = {
     'path': '',
@@ -4965,6 +5081,7 @@ def _download_best_result_for_language(
 
   context = _build_download_context(video_dir, video_basename)
   context['deadline_at'] = deadline_at
+  context['search_reason'] = search_reason
   normalized_language = _canonicalize_language_code(language_code) or _as_text(language_code).lower().strip()
   if not normalized_language:
     return response
@@ -4987,7 +5104,9 @@ def _download_best_result_for_language(
       raise RuntimeError(LUCKY_TIMEOUT_TOKEN)
 
   try:
-    results = _search_download_results(context, normalized_language)
+    results = _search_download_results(context, normalized_language, progress=progress)
+  except JobCancelled:
+    raise
   except RuntimeError as exc:
     if _as_text(exc) == LUCKY_TIMEOUT_TOKEN:
       raise
@@ -5019,6 +5138,14 @@ def _download_best_result_for_language(
         filtered_candidates.append(item)
         continue
 
+      # Episode-only provider names such as 3x11_-_Title can skip the
+      # filename filter when a real timing comparison is about to follow.
+      release = _as_text(item.get('release_name', ''))
+      prefix = re.match(r'^\s*(\d{1,2})[x\u0445](\d{1,3})(?!\d)', release, re.I)
+      if validate_candidate and prefix and _extract_season_episode(video_basename) == tuple(
+          part.zfill(2) for part in prefix.groups()):
+        filtered_candidates.append(item)
+        continue
       unknown_likelihood = int(item.get('unknown_match_likelihood', 0))
       if unknown_likelihood <= 0:
         unknown_eval = _unknown_match_likelihood_score(
@@ -5094,7 +5221,11 @@ def _download_best_result_for_language(
         pass
 
     try:
-      if validate_candidate is None:
+      if progress is not None:
+        target_path = _write_download_payload_to_target(
+          context, normalized_language, selected_result, validate_candidate=validate_candidate, progress=progress
+        )
+      elif validate_candidate is None:
         target_path = _write_download_payload_to_target(context, normalized_language, selected_result)
       else:
         target_path = _write_download_payload_to_target(
@@ -5231,50 +5362,22 @@ def _pick_best_local_any_language_match(video_dir, language_code):
   candidates.sort(key=lambda item: (len(os.path.basename(item)), os.path.basename(item).lower()))
   return candidates[0]
 
-def _build_unknown_match_risk_reason(video_basename, result):
-  release_name = _as_text(result.get('release_name', ''))
-  unknown_eval = _unknown_match_likelihood_score(
-    video_basename,
-    release_name,
-    similarity_score=int(result.get('similarity_score', 0))
-  )
-  score = int(unknown_eval.get('score', 0))
-  overlap = int(unknown_eval.get('title_overlap', 0))
-  video_signature = _build_release_signature(video_basename)
-  release_signature = _build_release_signature(release_name)
-
-  if len(video_signature.get('title_tokens', [])) >= 2 and overlap == 0:
-    return __language__(33289)
-  if (
-    _as_text(video_signature.get('year', '')).strip()
-    and _as_text(release_signature.get('year', '')).strip()
-    and _as_text(video_signature.get('year', '')).strip() != _as_text(release_signature.get('year', '')).strip()
-  ):
-    return __language__(33290)
-  if (
-    _as_text(video_signature.get('source', '')).strip()
-    and _as_text(release_signature.get('source', '')).strip()
-    and _as_text(video_signature.get('source', '')).strip() != _as_text(release_signature.get('source', '')).strip()
-  ):
-    return __language__(33291)
-  if score < 25:
-    return __language__(33292)
-  if score < 45:
-    return __language__(33293)
-  return __language__(33284)
-
-def _collect_lucky_unknown_candidates(video_dir, video_basename, language_code, max_candidates=3, deadline_at=None):
+def _collect_lucky_unknown_candidates(video_dir, video_basename, language_code, max_candidates=3, deadline_at=None,
+                                      progress=None, search_reason='', excluded_candidates=()):
   if not video_dir or not video_basename or not language_code:
     return []
 
   context = _build_download_context(video_dir, video_basename)
   context['deadline_at'] = deadline_at
+  context['search_reason'] = search_reason
   normalized_language = _canonicalize_language_code(language_code) or _as_text(language_code).lower().strip()
   if not normalized_language:
     return []
 
   try:
-    results = _search_download_results(context, normalized_language)
+    results = _search_download_results(context, normalized_language, progress=progress)
+  except JobCancelled:
+    raise
   except RuntimeError as exc:
     if _as_text(exc) == LUCKY_TIMEOUT_TOKEN:
       raise
@@ -5291,6 +5394,9 @@ def _collect_lucky_unknown_candidates(video_dir, video_basename, language_code, 
     if tier in ['exact', 'likely']:
       continue
 
+    if (item.get('provider_key'), item.get('file_id')) in excluded_candidates:
+      continue
+
     release_name = _as_text(item.get('release_name', '')).strip()
     provider_name = _as_text(item.get('provider', '')).strip()
     dedupe_key = '%s::%s' % (provider_name.lower(), release_name.lower())
@@ -5299,36 +5405,30 @@ def _collect_lucky_unknown_candidates(video_dir, video_basename, language_code, 
     seen_release.add(dedupe_key)
 
     candidate = dict(item)
-    unknown_eval = _unknown_match_likelihood_score(
-      video_basename,
-      release_name,
-      similarity_score=int(candidate.get('similarity_score', 0))
-    )
-    candidate['unknown_match_likelihood'] = int(unknown_eval.get('score', 0))
-    candidate['risk_reason'] = _build_unknown_match_risk_reason(video_basename, candidate)
+    candidate['risk_reason'] = candidate.get('sync_reason') or __language__(33284)
     unknown_candidates.append(candidate)
+    if len(unknown_candidates) >= max(1, max_candidates):
+      break
+  return unknown_candidates
 
-  unknown_candidates.sort(
-    key=lambda item: (
-      -int(item.get('unknown_match_likelihood', 0)),
-      -int(item.get('similarity_score', 0)),
-      -int(item.get('provider_score', 0)),
-      _as_text(item.get('release_name', '')).lower()
-    )
-  )
+def _lucky_search_reason(slot, results=False):
+  label = slot.get('label') or slot.get('code', '').upper()
+  if slot.get('timing') == 'wrong_language':
+    reason = 'The %s file contains a different language.' % label
+  elif slot.get('unsynced_path') or slot.get('rejected_candidates') or slot.get('timing') == 'unverified':
+    reason = 'No reliably synced %s subtitle found.' % label
+  else:
+    reason = 'No %s subtitle in this folder.' % label
+  return reason + (' Choose a subtitle to try; timing is not verified yet.' if results else ' Searching online...')
 
-  if max_candidates < 1:
-    max_candidates = 1
-  return unknown_candidates[:max_candidates]
-
-def _prompt_lucky_unknown_candidate(slot_label, candidates, video_basename=''):
+def _prompt_lucky_unknown_candidate(slot_label, candidates, video_basename='', reason=''):
   if not candidates:
     return None
 
   enriched = []
   for item in candidates:
     candidate = dict(item)
-    risk_reason = _as_text(candidate.get('risk_reason', '')).strip() or __language__(33284)
+    risk_reason = candidate.get('sync_reason') or _as_text(candidate.get('risk_reason', '')).strip() or __language__(33284)
     candidate['display_extra_line'] = risk_reason
     enriched.append(candidate)
 
@@ -5336,7 +5436,8 @@ def _prompt_lucky_unknown_candidate(slot_label, candidates, video_basename=''):
     selected_index = _select_download_result_with_custom_window(
       enriched,
       _as_text(slot_label) or '?',
-      _as_text(video_basename) or ''
+      _as_text(video_basename) or '',
+      reason=reason or ('No reliable %s match. Choose a subtitle to try.' % slot_label)
     )
   except Exception as exc:
     _log('lucky unknown picker failed, falling back to simple selector (%s)' % (exc), LOG_WARNING)
@@ -5355,7 +5456,7 @@ def _prompt_lucky_unknown_candidate(slot_label, candidates, video_basename=''):
     return None
   return enriched[selected_index]
 
-def _download_lucky_selected_candidate(video_dir, video_basename, slot, selected_candidate, deadline_at=None):
+def _download_lucky_selected_candidate(video_dir, video_basename, slot, selected_candidate, deadline_at=None, progress=None):
   if not selected_candidate:
     return ''
   context = _build_download_context(video_dir, video_basename)
@@ -5364,9 +5465,11 @@ def _download_lucky_selected_candidate(video_dir, video_basename, slot, selected
   if not language_code:
     return ''
   try:
-    target_path = _write_download_payload_to_target(context, language_code, selected_candidate)
+    target_path = _write_download_payload_to_target(context, language_code, selected_candidate, progress=progress)
     return target_path
   except SubtitleLanguageMismatch:
+    raise
+  except JobCancelled:
     raise
   except RuntimeError as exc:
     if _as_text(exc) == LUCKY_TIMEOUT_TOKEN:
@@ -5410,6 +5513,63 @@ def _offer_lucky_recovery_actions(missing_text):
   elif selected == 1:
     _run_manual_translation_action()
 
+def _find_embedded_english_reference():
+  from resources.lib.embedded_subtitles import extract_english_reference
+  action_context = _get_action_video_context()
+  if hasattr(action_context, 'embedded_english_reference'):
+    return action_context.embedded_english_reference
+  result = ''
+  track_found = False
+  video = _current_video_file_path()
+  if video and os.path.isfile(video):
+    progress = _create_lucky_progress()
+    state = [(0, 'Preparing embedded English subtitles for SmartSync...', '')]
+    started = time.monotonic()
+    last_update = [0.0]
+    def report(percent, message, detail=''):
+      state[0] = (percent, message, detail)
+    def poll(force=False):
+      now = time.monotonic()
+      if not force and now - last_update[0] < 0.2:
+        return
+      last_update[0] = now
+      percent, message, detail = state[0]
+      elapsed = '%ds elapsed' % int(now - started)
+      _progress_update(progress, percent, message, '%s | %s' % (detail, elapsed) if detail else elapsed)
+      _keep_translation_awake()
+    poll(force=True)
+    try:
+      tools = xbmcvfs.translatePath('special://home/addons/tools.ffmpeg-tools/bin')
+      job = CancellableJob(lambda cancel_event: extract_english_reference(
+        video, os.path.join(__profile__, 'embedded_references'), tools, cancel_event,
+        progress_callback=report, return_details=True
+      )).start()
+      details = _wait_for_network_job(job, progress, __language__(33072), on_poll=poll)
+      if isinstance(details, dict):
+        result = details.get('path', '')
+        track_found = bool(details.get('track_found'))
+        if details.get('error'):
+          _log('embedded English track found but sampled extraction failed: %s' % details.get('error'), LOG_WARNING)
+      else:
+        result = details or ''
+        track_found = bool(result)
+      poll(force=True)
+    except JobCancelled:
+      raise
+    except Exception as exc:
+      _log('embedded English reference unavailable: %s' % exc, LOG_WARNING)
+    finally:
+      _close_progress(progress)
+  action_context.embedded_english_reference = result
+  action_context.embedded_english_track_found = track_found
+  if result:
+    windows = _embedded_reference_windows(result)
+    _log('lucky using embedded English reference: %s%s' % (
+      result, ' (%d quick samples)' % len(windows) if windows else ''
+    ), LOG_INFO)
+  return result
+
+
 def _find_lucky_english_reference(
   video_dir,
   video_basename,
@@ -5426,6 +5586,17 @@ def _find_lucky_english_reference(
   }
   if not video_dir or not video_basename:
     return result
+
+  embedded = _find_embedded_english_reference()
+  if embedded:
+    return {'path': embedded, 'tier': 'embedded', 'origin': 'embedded'}
+
+  action_context = _get_action_video_context()
+  if getattr(action_context, 'embedded_english_track_found', False):
+    # Do not silently substitute an unrelated downloaded .en.srt when the
+    # movie has an English track but its samples could not be read.
+    _log('embedded English track is present but unavailable; skipping external English preview', LOG_WARNING)
+    return {'path': '', 'tier': '', 'origin': 'embedded_unavailable'}
 
   exact_local = _pick_best_exact_local_language_match(video_dir, video_basename, 'en')
   if exact_local:
@@ -5449,22 +5620,19 @@ def _find_lucky_english_reference(
     if allow_unknown_download:
       required_tiers.append('unknown')
 
-    downloaded = _download_best_result_for_language(
-      video_dir,
-      video_basename,
-      'en',
-      language_label='English',
-      required_tiers=required_tiers,
-      fallback_to_top=False,
-      notify_errors=False,
-      max_write_attempts=4,
-      request_delay_seconds=request_delay_seconds,
-      max_provider_attempts=2,
-      retry_delay_seconds=0.95,
-      deadline_at=deadline_at,
-      progress_callback=progress_callback,
-      progress_label='English reference'
-    )
+    progress = _create_lucky_progress()
+    try:
+      _progress_update(progress, 5, 'Finding English subtitles...')
+      downloaded = _download_best_result_for_language(
+        video_dir, video_basename, 'en', language_label='English',
+        required_tiers=required_tiers, fallback_to_top=False, notify_errors=False,
+        max_write_attempts=4, request_delay_seconds=request_delay_seconds,
+        max_provider_attempts=2, retry_delay_seconds=0.95, deadline_at=deadline_at,
+        progress_callback=progress_callback, progress_label='English reference', progress=progress,
+        search_reason='Looking for an English timing reference for SmartSync...'
+      )
+    finally:
+      _close_progress(progress)
     if downloaded.get('path'):
       selected_result = downloaded.get('result') or {}
       selected_tier = _as_text(selected_result.get('sync_tier', 'unknown')).lower()
@@ -5592,7 +5760,7 @@ def _lucky_correction_is_verified(analysis):
           (corrected['score'] >= raw.get('score', 0) + 0.04 or
            analysis.get('trimmed_opening_cues') or analysis.get('edit_cut_ms') is not None))
 
-def _run_download_for_language(video_dir, video_basename, language_code, language_label=''):
+def _run_download_for_language(video_dir, video_basename, language_code, language_label='', excluded_candidates=()):
   if not video_dir or not video_basename:
     _notify(__language__(33175), NOTIFY_WARNING)
     return None
@@ -5620,6 +5788,11 @@ def _run_download_for_language(video_dir, video_basename, language_code, languag
     return None
 
   _close_progress(progress)
+  if excluded_candidates:
+    results = [item for item in results if (item.get('provider_key'), item.get('file_id')) not in excluded_candidates]
+    if not results:
+      __msg_box__.ok(__scriptname__, 'No other %s download is available. The previous file did not match the English timing.' % language_label)
+      return None
   if len(results) == 0:
     _notify(__language__(33177) % (language_label), NOTIFY_WARNING)
     return None
@@ -6056,7 +6229,10 @@ def _prepare_and_merge_subtitles(subs, preserve_timing=False):
     merged_temp = mergesubs(substemp, preserve_timing=preserve_timing)
 
     if len(subs) > 1:
-      merged_output = _build_merged_ass_output_path(subs[0])
+      primary = subs[0]
+      if os.path.dirname(primary) == os.path.join(__profile__, 'embedded_references'):
+        primary = subs[1]
+      merged_output = _build_merged_ass_output_path(primary)
     else:
       merged_output = _build_single_ass_output_path(subs[0])
     if xbmcvfs.exists(merged_output):
@@ -6712,7 +6888,7 @@ def _focus_video_for_lucky_preview(state=None):
 def _let_lucky_preview_play(duration_ms=5000):
   # Let users actually watch subtitle timing in fullscreen before asking.
   _notify(
-    'Previewing subtitles for 5 seconds. The sync confirmation will appear after this preview.',
+    'Check the English reference against the spoken dialogue. A timing question follows after 5 seconds.',
     NOTIFY_INFO,
     timeout=4500
   )
@@ -6774,8 +6950,12 @@ def _run_lucky_translate_missing_slots(
   exclude_source_paths=None,
   require_english_source=False,
   notify=False,
-  progress_callback=None
+  progress_callback=None,
+  user_requested=False
 ):
+  if not user_requested:
+    _log('lucky translation skipped: no explicit AI action selected', LOG_INFO)
+    return
   missing_slots = _lucky_missing_slots(slots)
   if len(missing_slots) == 0:
     return
@@ -6822,7 +7002,9 @@ def _run_lucky_translate_missing_slots(
   prompt = 'Translate with AI from %s to %s?' % (source_label, target_text)
   prompt += '[CR][CR]This sends subtitle text to OpenAI.'
   try:
-    confirmed = __msg_box__.yesno(__language__(33230), prompt)
+    confirmed = __msg_box__.select(
+      prompt, [__language__(33133), 'Translate with AI']
+    ) == 1
   except Exception:
     confirmed = False
   if not confirmed:
@@ -6852,6 +7034,8 @@ def _run_lucky_translate_missing_slots(
         if notify:
           _notify(__language__(33243) % (slot['label'], source_label), NOTIFY_INFO, timeout=3500)
         _log('lucky translation created for %s from %s: %s' % (slot['code'], source_subtitle, translated_path), LOG_INFO)
+      except JobCancelled:
+        break
       except Exception as exc:
         _log('lucky translation failed for %s (%s)' % (slot['code'], exc), LOG_WARNING)
         if notify:
@@ -6867,21 +7051,89 @@ def _cleanup_lucky_temp_sync_files(temp_paths):
     except Exception:
       pass
 
-def _cleanup_lucky_downloaded_files(slots):
-  """Remove downloaded subtitle files when the Lucky flow fails before finalizing."""
-  for slot in (slots if isinstance(slots, list) else [slots]):
-    origin = _as_text(slot.get('origin', '')).lower()
-    path = _as_text(slot.get('path', '')).strip()
-    if not path or not origin:
-      continue
-    # Only clean up files we downloaded or generated — never remove local_exact files.
-    if origin.startswith('download_') or origin in ('smartsync', 'translated'):
-      try:
-        if xbmcvfs.exists(path):
-          xbmcvfs.delete(path)
-          _log('lucky cleanup removed: %s (origin=%s)' % (path, origin), LOG_INFO)
-      except Exception:
-        pass
+def _recover_lucky_subtitles(slots, video_dir, video_basename, reference_path, temp_paths):
+  """Let the viewer choose how to handle a missing or unverified language."""
+  global ACTIVE_LUCKY_REQUEST
+  for slot in _lucky_missing_slots(slots):
+    while not slot.get('path'):
+      available = [item for item in slots if item.get('path')]
+      actions = ['cancel', 'download']
+      options = [__language__(33133), 'Find another %s subtitle' % slot['label']]
+      if reference_path and slot.get('unsynced_path'):
+        actions.append('sync')
+        options.append('Fix %s timing manually using English' % slot['label'])
+      if available:
+        actions.append('single')
+        options.append('Watch with %s only' % available[0]['label'])
+        if reference_path and available[0]['code'] != 'en':
+          actions.append('pair')
+          options.append('Watch with %s and English' % available[0]['label'])
+      if reference_path and _is_lucky_ai_translate_enabled() and _is_ai_translation_enabled() and _get_openai_api_key():
+        actions.append('translate')
+        options.append('Translate English to %s with AI...' % slot['label'])
+      message = ('Could not match %s timing to English.' if slot.get('rejected_candidates') or
+                 slot.get('unsynced_path') else 'No usable %s subtitle found.') % slot['label']
+      selected = __msg_box__.select(message, options)
+      if selected is None or selected < 0 or selected >= len(actions) or actions[selected] == 'cancel':
+        return False
+      action = actions[selected]
+      _log('lucky recovery selected: language=%s action=%s' % (slot['code'], action), LOG_INFO)
+      if action in ('single', 'pair'):
+        track = available[0]
+        previous_request = ACTIVE_LUCKY_REQUEST
+        chosen = [track] if action == 'single' else [track, {'code': 'en'}]
+        ACTIVE_LUCKY_REQUEST = _lucky_playback_key(chosen)
+        try:
+          if action == 'single':
+            loaded = _finalize_lucky_single_display(track['path'], video_dir, [])
+          else:
+            loaded = _finalize_lucky_dual_display(track['path'], reference_path, video_dir, [], preserve_timing=True)
+        finally:
+          ACTIVE_LUCKY_REQUEST = previous_request
+        if loaded:
+          if action == 'single' and track['path'] in temp_paths:
+            temp_paths.remove(track['path'])
+          _notify('Showing %s subtitles.' % (track['label'] if action == 'single' else track['label'] + ' and English'))
+          return False
+        _notify('Kodi could not load the selected subtitles.', NOTIFY_WARNING)
+        continue
+      if action == 'translate':
+        _run_lucky_translate_missing_slots(
+          [slot], video_dir, video_basename, reference_path,
+          require_english_source=True, user_requested=True
+        )
+        continue
+      target = slot.get('unsynced_path') if action == 'sync' else _run_download_for_language(
+        video_dir, video_basename, slot['code'], slot['label'], excluded_candidates=slot.get('rejected_candidates', ())
+      )
+      if not target:
+        continue
+      slot['unsynced_path'] = target
+      if reference_path and action == 'download':
+        result = _run_lucky_smartsync_to_reference(reference_path, target)
+        if result.get('timing') not in ('aligned', 'synced'):
+          if result.get('timing') == 'wrong_language':
+            slot['unsynced_path'] = ''
+          _notify('This download did not match the English reference.', NOTIFY_WARNING)
+          continue
+        slot['path'] = result.get('path') or target
+        slot['timing'] = result['timing']
+        temp_paths.extend(result.get('temp_paths', []))
+      elif reference_path:
+        result = _run_smart_sync_pipeline(
+          reference_path, target, allow_ai_fallback=False,
+          video_dir=video_dir, video_basename=video_basename
+        )
+        if result.get('cancelled') or not result.get('applied'):
+          continue
+        slot['path'] = result.get('play_path') or target
+        slot['timing'] = 'confirmed'
+        temp_paths.extend(result.get('temp_paths', []))
+      else:
+        slot['path'] = target
+        slot['timing'] = 'unverified'
+      slot['source_path'] = target
+  return True
 
 def _finalize_lucky_single_display(subtitle_path, video_dir, smart_sync_temp_files):
   """Activate one acquired subtitle; kept separate from dual presentation."""
@@ -6929,7 +7181,7 @@ def _lucky_cache_signature(reference_path, sources, outputs):
       if len(data) != stat.st_size():
         return None
       files[path] = hashlib.sha256(data).hexdigest()
-    return [1, video, media_hash, size, xbmcvfs.Stat(video).st_mtime(),
+    return [2, video, media_hash, size, xbmcvfs.Stat(video).st_mtime(),
             _is_smart_sync_frame_rate_correction_enabled(), files]
   except Exception:
     return None
@@ -6974,9 +7226,58 @@ def _save_lucky_timing_cache(slots, reference_path):
       os.remove(temp_path)
 
 
+def _lucky_playback_key(slots):
+  codes = [slot['code'] for slot in slots]
+  if len(codes) == 2:
+    settings = ['subtitle_locations', 'dualsub_swap', 'autoShft', 'autoShftAmt', 'minTime']
+    settings.extend(prefix + field for prefix in ('top_', 'bottom_') for field in (
+      'fontsize', 'bold', 'font', 'color', 'background', 'shadow', 'outline', 'verticalmargin'))
+    codes.append(hashlib.sha256(json.dumps([__addon__.getSetting(k) for k in settings]).encode()).hexdigest())
+  return codes
+
+
+def _legacy_lucky_outputs(slots):
+  # Older versions kept verified track hashes, but did not store the playback choice.
+  try:
+    with open(_lucky_cache_file(slots), encoding='utf-8') as handle:
+      saved = json.load(handle)
+    outputs = saved['outputs']
+    signature = saved['signature']
+    if (len(outputs) == len(slots) and signature and
+        signature == _lucky_cache_signature(saved['reference'], saved['sources'], outputs)):
+      return outputs
+  except (OSError, ValueError, KeyError, TypeError):
+    pass
+  return None
+
+
 def _run_lucky_acquisition(slots):
+  global ACTIVE_LUCKY_REQUEST
+  video = _current_video_file_path()
+  try:
+    if video and len(slots) in (1, 2):
+      ACTIVE_LUCKY_REQUEST = _lucky_playback_key(slots)
+      saved = playback_choice.lookup(__profile__, video, ACTIVE_LUCKY_REQUEST)
+      if saved and _activate_subtitle_for_playback(saved):
+        _log('i feel lucky: reused saved playback subtitles', LOG_INFO)
+        _notify('Using your saved subtitles.')
+        return
+      outputs = _legacy_lucky_outputs(slots)
+      if outputs:
+        video_dir, _ = _current_video_context()
+        loaded = (_finalize_lucky_single_display(outputs[0], video_dir, []) if len(outputs) == 1 else
+                  _finalize_lucky_dual_display(*outputs, video_dir, [], preserve_timing=True))
+        if loaded:
+          _log('i feel lucky: reused previously verified tracks', LOG_INFO)
+          _notify('Using your previously synced subtitles.')
+          return
+    return _acquire_lucky_subtitles(slots)
+  finally:
+    ACTIVE_LUCKY_REQUEST = None
+
+
+def _acquire_lucky_subtitles(slots):
   global LUCKY_FLOW_ACTIVE
-  LUCKY_FLOW_ACTIVE = True
   video_dir, video_basename = _current_video_context()
   if not video_dir or not video_basename:
     _show_lucky_center_summary(__language__(33230), [__language__(33175)])
@@ -6987,6 +7288,7 @@ def _run_lucky_acquisition(slots):
     return
 
   _cleanup_generated_movie_sidecars(video_dir, video_basename)
+  LUCKY_FLOW_ACTIVE = True
   _log('i feel lucky start: video_dir=%s video=%s' % (video_dir, video_basename), LOG_INFO)
 
   progress = _create_lucky_progress()
@@ -7049,38 +7351,18 @@ def _run_lucky_acquisition(slots):
       smart_sync_temp_files.extend(sync_apply.get('temp_paths', []))
 
   def _confirm_uncertain_slot(slot):
-    nonlocal progress
     if not slot.get('path') or slot.get('timing') not in ('unverified', 'wrong_language'):
       return
-    if slot.get('timing') == 'unverified' and slot.get('preview_ms') and _is_lucky_prompt_english_test_enabled():
-      _close_progress(progress)
-      progress = None
-      preview = _run_lucky_english_sync_preview(slot['path'], start_ms=slot['preview_ms'])
-      if preview.get('started'):
-        _log('lucky timing preview started: language=%s position_ms=%s' %
-             (slot['code'], slot['preview_ms']), LOG_INFO)
-        try:
-          _let_lucky_preview_play(5000)
-          choice = __msg_box__.select(
-            'Does the %s subtitle timing look correct here?' % slot['label'],
-            [__language__(33271), __language__(33273), __language__(33133)]
-          )
-        finally:
-          _restore_lucky_preview_state(preview.get('state'))
-        _log('lucky timing preview decision: language=%s choice=%s' % (slot['code'], choice), LOG_INFO)
-        if choice in (-1, 2):
-          raise RuntimeError(lucky_cancel_token)
-        if choice == 0:
-          slot['timing'] = 'confirmed'
-      progress = _create_lucky_progress()
-    if slot.get('timing') != 'confirmed':
-      slot['path'] = ''
-      slot['origin'] = 'missing'
+    if slot.get('candidate'):
+      slot.setdefault('rejected_candidates', set()).add(slot['candidate'])
+    slot['unsynced_path'] = slot['path'] if slot['timing'] == 'unverified' else ''
+    slot['path'] = ''
+    slot['origin'] = 'missing'
 
   def _attempt_download_for_slot(slot, required_tiers, fallback_to_top, percent, status_label, delay_seconds,
                                  validate_candidate=None, deadline_at=None):
     def _progress_line(message):
-      _step(percent, status_label, message)
+      _step(percent, _lucky_search_reason(slot), message)
 
     excluded_candidates = set(slot.get('rejected_candidates', ()))
     if slot.get('candidate'):
@@ -7101,7 +7383,9 @@ def _run_lucky_acquisition(slots):
       progress_label=slot['label'],
       deadline_at=deadline_at or search_phase_deadline_at,
       validate_candidate=validate_candidate,
-      excluded_candidates=excluded_candidates
+      excluded_candidates=excluded_candidates,
+      progress=progress,
+      search_reason=_lucky_search_reason(slot)
     )
     slot.setdefault('rejected_candidates', set()).update(result.get('rejected_candidates', ()))
     path = result.get('path')
@@ -7140,8 +7424,14 @@ def _run_lucky_acquisition(slots):
         _status('%s: local subtitle found (%s).' % (slots[1]['label'], os.path.basename(automatch.get('subtitle2'))))
 
     if _is_lucky_smartsync_enabled() and not _lucky_missing_slots(slots) and _current_video_file_path():
-      cached_reference = _pick_best_exact_local_language_match(video_dir, video_basename, 'en')
-      if not cached_reference and _is_lucky_allow_english_likely():
+      _close_progress(progress)
+      progress = None
+      cached_reference = _find_embedded_english_reference()
+      progress = _create_lucky_progress()
+      embedded_track_found = getattr(_get_action_video_context(), 'embedded_english_track_found', False)
+      if not cached_reference and not embedded_track_found:
+        cached_reference = _pick_best_exact_local_language_match(video_dir, video_basename, 'en')
+      if not cached_reference and not embedded_track_found and _is_lucky_allow_english_likely():
         cached_reference = _pick_best_local_likely_language_match(video_dir, video_basename, 'en')
       cached_paths = _load_lucky_timing_cache(slots, cached_reference) if cached_reference else None
       if cached_paths:
@@ -7151,10 +7441,30 @@ def _run_lucky_acquisition(slots):
           _log('lucky reused verified timing: %s' % video_basename, LOG_INFO)
           return
 
-    download_request_delay_seconds = 0.0
+    for slot in slots:
+      saved = os.path.join(video_dir, 'DualSubtitles', '%s.%s.smartsync.srt' % (video_basename, slot['code']))
+      reuse_saved = slot['code'] != 'en' and _is_lucky_smartsync_enabled() and xbmcvfs.exists(saved)
+      if slot['code'] == 'en' or reuse_saved:
+        _close_progress(progress)
+        progress = None
+        embedded = _find_embedded_english_reference()
+        progress = _create_lucky_progress()
+        if embedded and reuse_saved:
+          try:
+            analysis = _run_smart_sync_local(embedded, saved, progress=progress, prefer_simple_alignment=True)
+          except JobCancelled:
+            raise
+          except Exception as exc:
+            _log('Could not reuse saved subtitle %s: %s' % (saved, exc), LOG_WARNING)
+            continue
+          if analysis.get('raw_sections', {}).get('verified') and not analysis.get('same_dialogue'):
+            slot.update(path=saved, origin='local_synced', analysis=analysis)
+        elif embedded:
+          slot.update(path=embedded, origin='embedded', timing='aligned')
+
     if _is_lucky_download_enabled():
       for slot in _lucky_missing_slots(slots):
-        status_line = __language__(33258) % (slot['label'])
+        status_line = _lucky_search_reason(slot)
         _step(18, status_line)
         downloaded = _attempt_download_for_slot(
           slot,
@@ -7162,9 +7472,8 @@ def _run_lucky_acquisition(slots):
           fallback_to_top=False,
           percent=26,
           status_label=status_line,
-          delay_seconds=download_request_delay_seconds
+          delay_seconds=0.0
         )
-        download_request_delay_seconds = 1.15
         if downloaded:
           release_name = _as_text(slot.get('last_release', '')).strip() or os.path.basename(_as_text(slot.get('path', '')))
           tier_text = _as_text(slot.get('last_tier', 'unknown')).upper()
@@ -7185,15 +7494,13 @@ def _run_lucky_acquisition(slots):
       def _english_progress(message):
         _step(46, __language__(33261), message)
 
+      _close_progress(progress)
+      progress = None
       english_reference = _find_lucky_english_reference(
-        video_dir,
-        video_basename,
-        request_delay_seconds=download_request_delay_seconds,
-        allow_unknown_download=False,
-        allow_unknown_local=False,
-        progress_callback=_english_progress,
-        deadline_at=search_phase_deadline_at
-      )
+          video_dir, video_basename, request_delay_seconds=0.0,
+          allow_unknown_download=False, allow_unknown_local=False,
+          progress_callback=_english_progress, deadline_at=search_phase_deadline_at)
+      progress = _create_lucky_progress()
       english_reference_path = english_reference.get('path')
       english_reference_tier = _as_text(english_reference.get('tier', '')).lower()
 
@@ -7207,12 +7514,12 @@ def _run_lucky_acquisition(slots):
     # Interactive previews and timing analysis have their own cancellation.
     search_phase_timeout_active = False
 
-    can_use_reference_for_sync = english_reference_tier in ['exact', 'likely']
+    can_use_reference_for_sync = english_reference_tier in ['exact', 'likely', 'embedded']
     should_test_english_reference = False
-    if english_reference_path and english_reference_tier == 'likely':
+    if english_reference_path and can_use_reference_for_sync and english_reference_tier != 'embedded':
       should_test_english_reference = _is_lucky_prompt_english_test_enabled() and _is_lucky_strict_english_preview_enabled()
 
-    if should_test_english_reference and english_reference_path and can_use_reference_for_sync:
+    while should_test_english_reference and english_reference_path and can_use_reference_for_sync:
       _close_progress(progress)
       progress = None
       preview_result = _run_lucky_english_sync_preview(english_reference_path)
@@ -7238,12 +7545,24 @@ def _run_lucky_acquisition(slots):
           english_preview_confirmed_sync = True
         else:
           rejected_english_reference_path = english_reference_path
-          english_reference_path = ''
-          english_reference_tier = ''
-          can_use_reference_for_sync = False
           _log('lucky english reference rejected by user after preview', LOG_INFO)
-          _status('English preview marked as not in sync; reference was rejected.')
-          _step(68, __language__(33264), __language__(33270))
+          selected = __msg_box__.select(
+            'The English reference is out of sync. Choose another reference.',
+            [__language__(33133), 'Choose an English subtitle file...', 'Find and download English subtitles...']
+          )
+          if selected == 1:
+            replacement, _ = _browse_for_subtitle('Choose an English subtitle that matches the video', video_dir)
+          elif selected == 2:
+            replacement = _run_download_for_language(video_dir, video_basename, 'en', 'English')
+          else:
+            raise RuntimeError(lucky_cancel_token)
+          if not replacement:
+            raise RuntimeError(lucky_cancel_token)
+          english_reference_path = replacement
+          english_reference_tier = 'likely'
+          continue
+      else:
+        raise RuntimeError(lucky_cancel_token)
       progress = _create_lucky_progress()
       paused_now = _pause_lucky_background_playback()
       if paused_now:
@@ -7251,6 +7570,7 @@ def _run_lucky_acquisition(slots):
         _step(68, __language__(33264), 'Playback paused for Lucky processing')
       else:
         _step(68, __language__(33264))
+      break
 
     if _is_lucky_smartsync_enabled() and english_reference_path and can_use_reference_for_sync:
       for slot in slots:
@@ -7273,13 +7593,7 @@ def _run_lucky_acquisition(slots):
           continue
         if _is_lucky_download_enabled():
           def validate_alternative(path):
-            nonlocal progress
-            _close_progress(progress)
-            progress = None
-            try:
-              analysis = _analyze_lucky_timing(english_reference_path, path)
-            finally:
-              progress = _create_lucky_progress()
+            analysis = _run_smart_sync_local(english_reference_path, path, progress=progress, prefer_simple_alignment=True)
             if analysis.get('same_dialogue'):
               return False
             if analysis.get('raw_sections', {}).get('verified') or _lucky_correction_is_verified(analysis):
@@ -7312,11 +7626,11 @@ def _run_lucky_acquisition(slots):
           video_basename,
           missing_slot.get('code', ''),
           max_candidates=3,
-          deadline_at=fallback_deadline_at
+          deadline_at=fallback_deadline_at,
+          progress=progress,
+          search_reason=_lucky_search_reason(missing_slot),
+          excluded_candidates=missing_slot.get('rejected_candidates', ())
         )
-        rejected = missing_slot.get('rejected_candidates', set())
-        unknown_candidates = [candidate for candidate in unknown_candidates
-                              if (candidate.get('provider_key'), candidate.get('file_id')) not in rejected]
         unknown_candidates_by_slot[slot_key] = unknown_candidates
         _log(
           'lucky dual unknown fallback candidates: language=%s count=%d'
@@ -7328,33 +7642,6 @@ def _run_lucky_acquisition(slots):
     # legitimately take several minutes for long subtitle files.
     search_phase_timeout_active = False
 
-    if len(_lucky_missing_slots(slots)) > 0 and _is_lucky_ai_translate_enabled():
-      ai_slots = []
-      for missing_slot in _lucky_missing_slots(slots):
-        slot_key = _as_text(missing_slot.get('slot', missing_slot.get('code', ''))).strip() or missing_slot.get('code', '')
-        if len(unknown_candidates_by_slot.get(slot_key, [])) > 0:
-          continue
-        ai_slots.append(missing_slot)
-
-      if len(ai_slots) > 0:
-        def _translation_progress(message):
-          _step(84, __language__(33260), message)
-
-        _run_lucky_translate_missing_slots(
-          ai_slots,
-          video_dir,
-          video_basename,
-          english_reference_path,
-          exclude_source_paths=[rejected_english_reference_path] if rejected_english_reference_path else None,
-          require_english_source=True,
-          notify=False,
-          progress_callback=_translation_progress
-        )
-        for ai_slot in ai_slots:
-          if ai_slot.get('path') and _as_text(ai_slot.get('origin', '')).lower() == 'translated':
-            _status('%s: generated via AI translation from English reference.' % (ai_slot.get('label', ai_slot.get('code', 'target'))))
-
-    rejected_language_slots = []
     if len(_lucky_missing_slots(slots)) > 0 and _is_lucky_download_enabled():
       _step(88, __language__(33260))
       _close_progress(progress)
@@ -7367,7 +7654,8 @@ def _run_lucky_acquisition(slots):
         while remaining:
           _close_progress(progress)
           progress = None
-          risky_candidate = _prompt_lucky_unknown_candidate(slot['label'], remaining, video_basename)
+          risky_candidate = _prompt_lucky_unknown_candidate(
+            slot['label'], remaining, video_basename, reason=_lucky_search_reason(slot, results=True))
           if not risky_candidate:
             _log('lucky user skipped risky candidates for %s' % (slot.get('code', 'target')), LOG_WARNING)
             break
@@ -7377,14 +7665,13 @@ def _run_lucky_acquisition(slots):
           try:
             risky_path = _download_lucky_selected_candidate(
               video_dir, video_basename, slot, risky_candidate,
-              deadline_at=LuckyDeadline(search_phase_timeout_seconds).deadline_at
+              deadline_at=LuckyDeadline(search_phase_timeout_seconds).deadline_at,
+              progress=progress
             )
           except SubtitleLanguageMismatch as exc:
             remaining = [candidate for candidate in remaining
                          if (candidate.get('provider_key'), candidate.get('file_id')) !=
                             (risky_candidate.get('provider_key'), risky_candidate.get('file_id'))]
-            if slot not in rejected_language_slots:
-              rejected_language_slots.append(slot)
             _close_progress(progress)
             progress = None
             _notify(_as_text(exc), NOTIFY_WARNING)
@@ -7421,14 +7708,16 @@ def _run_lucky_acquisition(slots):
         progress = _create_lucky_progress()
       _step(90, __language__(33265))
 
-    if _lucky_missing_slots(rejected_language_slots) and _is_lucky_ai_translate_enabled():
+    if _lucky_missing_slots(slots):
       _close_progress(progress)
       progress = None
-      _run_lucky_translate_missing_slots(
-        rejected_language_slots, video_dir, video_basename, english_reference_path,
-        exclude_source_paths=[rejected_english_reference_path] if rejected_english_reference_path else None,
-        require_english_source=True
-      )
+      if not _recover_lucky_subtitles(
+          slots, video_dir, video_basename,
+          english_reference_path if can_use_reference_for_sync else '',
+          smart_sync_temp_files
+      ):
+        _cleanup_lucky_temp_sync_files(smart_sync_temp_files)
+        return
       progress = _create_lucky_progress()
 
     _step(94, __language__(33265))
@@ -7465,7 +7754,7 @@ def _run_lucky_acquisition(slots):
       _cleanup_lucky_temp_sync_files(smart_sync_temp_files)
       return
 
-    _step(100, __language__(33282) if len(slots) == 1 else __language__(33266))
+    _step(95, 'Loading subtitles...' if len(slots) == 1 else 'Combining the two subtitle tracks...')
     if len(slots) == 1:
       finalized = _finalize_lucky_single_display(subtitle1, video_dir, smart_sync_temp_files)
     else:
@@ -7475,7 +7764,8 @@ def _run_lucky_acquisition(slots):
       )
 
     if finalized:
-      if can_use_reference_for_sync and (english_reference_tier == 'exact' or english_preview_confirmed_sync):
+      _step(100, 'Subtitles ready.')
+      if can_use_reference_for_sync and (english_reference_tier in ('exact', 'embedded') or english_preview_confirmed_sync):
         _save_lucky_timing_cache(slots, english_reference_path)
       _status((__language__(33280) % (_lucky_slot_label(slots[0]))) if len(slots) == 1 else __language__(33238))
       _close_progress(progress)
@@ -7507,9 +7797,8 @@ def _run_lucky_acquisition(slots):
       )
   except RuntimeError as exc:
     exc_text = _as_text(exc)
-    if exc_text == lucky_cancel_token:
+    if isinstance(exc, JobCancelled) or exc_text == lucky_cancel_token:
       _cleanup_lucky_temp_sync_files(smart_sync_temp_files)
-      _cleanup_lucky_downloaded_files(slots)
       _show_lucky_center_summary(
         __language__(33230),
         _build_lucky_dual_result_summary(
@@ -7523,7 +7812,6 @@ def _run_lucky_acquisition(slots):
       return
     if exc_text == lucky_timeout_token:
       _cleanup_lucky_temp_sync_files(smart_sync_temp_files)
-      _cleanup_lucky_downloaded_files(slots)
       _log('i feel lucky search phase timed out after %d seconds' % (search_phase_timeout_seconds), LOG_WARNING)
       _status('Search timed out after %d seconds.' % (search_phase_timeout_seconds))
       _close_progress(progress)
@@ -7539,7 +7827,6 @@ def _run_lucky_acquisition(slots):
       )
       return
     _cleanup_lucky_temp_sync_files(smart_sync_temp_files)
-    _cleanup_lucky_downloaded_files(slots)
     _log('i feel lucky runtime error: %s' % (exc), LOG_WARNING)
     _show_lucky_center_summary(
       __language__(33230),
@@ -7553,7 +7840,6 @@ def _run_lucky_acquisition(slots):
     )
   except Exception as exc:
     _cleanup_lucky_temp_sync_files(smart_sync_temp_files)
-    _cleanup_lucky_downloaded_files(slots)
     _log('i feel lucky unexpected error: %s' % (exc), LOG_ERROR)
     _show_lucky_center_summary(
       __language__(33230),
@@ -7707,38 +7993,50 @@ def _run_change_subtitle_pair_action():
     _notify(__language__(33314), NOTIFY_WARNING)
     return
 
+  corrected = [path for path in _list_srt_files(os.path.join(video_dir, 'DualSubtitles'), include_generated=True)
+               if path.lower().endswith('.smartsync.srt') and subtitle_matches_video(video_basename, path)]
   subtitle_paths = [
     path for path in _list_srt_files(video_dir, include_generated=True)
     if subtitle_matches_video(video_basename, path)
   ]
   entries = []
-  for path in subtitle_paths:
+  for path in dict.fromkeys(corrected + subtitle_paths):
+    if path.lower().endswith('..srt'):
+      continue
     code = _detect_language_from_filename(path) or _detect_language_from_content(path) or 'unk'
-    entries.append({'path': path, 'code': code})
+    label = ('%s (SmartSync)' % _language_display_name(code)) if path in corrected else _build_compact_display_name(os.path.basename(path), 40, 16)
+    entries.append({'path': path, 'code': code, 'label': label})
+  embedded = _find_embedded_english_reference()
+  if embedded:
+    entries.append({'path': embedded, 'code': 'en', 'label': 'English (embedded)'})
 
   pairs = build_subtitle_pairs(entries, (
     _parse_language_code('preferred_language_1'),
     _parse_language_code('preferred_language_2'),
   ))
-  if not pairs:
-    _notify(__language__(33315), NOTIFY_WARNING)
+  if not entries:
+    _notify('No subtitle tracks found for this video.', NOTIFY_WARNING)
     return
 
-  options = []
-  for first, second in pairs:
-    first_name = _build_compact_display_name(os.path.basename(first['path']), 40, 16)
-    second_name = _build_compact_display_name(os.path.basename(second['path']), 40, 16)
-    options.append('[%s] %s + [%s] %s' % (
-      first['code'].upper(), first_name, second['code'].upper(), second_name,
-    ))
-
-  selected = __msg_box__.select(__language__(33313), options)
-  if selected is None or selected < 0 or selected >= len(pairs):
+  options = ['[%s] %s + [%s] %s' % (first['code'].upper(), first['label'], second['code'].upper(), second['label'])
+             for first, second in pairs]
+  options.extend('Watch with %s only - %s' % (_language_display_name(item['code']), item['label']) for item in entries)
+  selected = __msg_box__.select('Choose subtitles for this video', options)
+  if selected is None or not 0 <= selected < len(options):
     return
+  if selected >= len(pairs):
+    return _finalize_lucky_single_display(entries[selected - len(pairs)]['path'], video_dir, [])
   first, second = pairs[selected]
-  _log('changed subtitle pair: first=%s second=%s' % (first['path'], second['path']), LOG_INFO)
-  _finalize_selected_subtitle_paths(
-    first['path'], second['path'], subtitle1_dir=video_dir,
+  if first['path'] == embedded:
+    first, second = second, first
+  if second['path'] == embedded and not first['path'].lower().endswith('.smartsync.srt'):
+    sync = _run_lucky_smartsync_to_reference(embedded, first['path'])
+    if sync.get('timing') not in ('synced', 'aligned'):
+      if not __msg_box__.yesno(__scriptname__, 'Timing could not be verified. Show this pair with its original timing?'):
+        return
+    first = dict(first, path=sync.get('path') or first['path'])
+  return _finalize_selected_subtitle_paths(
+    first['path'], second['path'], subtitle1_dir=video_dir, preserve_timing=second['path'] == embedded,
   )
 
 action = params.get('action', 'search')

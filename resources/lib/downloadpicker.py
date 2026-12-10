@@ -16,12 +16,14 @@ class DownloadPickerDialog(xbmcgui.WindowXMLDialog):
   CONTROL_TITLE = 1001
   CONTROL_SUBTITLE = 1002
   CONTROL_STATUS = 1003
+  CONTROL_EXPLANATION = 1004
   CONTROL_LIST = 1200
   CONTROL_CANCEL = 9000
 
   def __init__(self, *args, **kwargs):
     self.heading = kwargs.pop('heading', '')
     self.subtitle = kwargs.pop('subtitle', '')
+    self.explanation = kwargs.pop('explanation', '')
     self.providers = kwargs.pop('providers', '')
     self.listitems = kwargs.pop('listitems', [])
     self.selected_index = -1
@@ -31,6 +33,7 @@ class DownloadPickerDialog(xbmcgui.WindowXMLDialog):
   def onInit(self):
     self._safe_set_label(self.CONTROL_TITLE, self.heading)
     self._safe_set_label(self.CONTROL_SUBTITLE, self.subtitle)
+    self._safe_set_label(self.CONTROL_EXPLANATION, self.explanation)
     self._update_status()
 
     try:
