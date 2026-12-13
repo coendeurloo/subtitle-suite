@@ -82,7 +82,7 @@ from resources.lib.translation_checkpoint import TranslationCheckpoint
 from resources.lib.translation_prompt import _build_translation_prompt
 from resources.lib.translation_batches import _split_translation_lines
 from resources.lib.translation_progress import TranslationRequestProgress
-from resources.lib.subtitle_pair_picker import subtitle_matches_video, build_subtitle_pairs
+from resources.lib.subtitle_pair_picker import subtitle_matches_video, build_subtitle_pairs, build_choice_labels
 DOWNLOAD_PROVIDER_WARNING_SHOWN = {}
 DOWNLOAD_PROVIDER_RUNTIME_DISABLED = {}
 OPENAI_RESPONSE_FORMAT_SUPPORTED = None
@@ -2338,7 +2338,7 @@ def _smart_sync_status(message_id, *values):
     return fallbacks[message_id] % values
 
 
-def _run_smart_sync_job(operation, progress=None, minimum_percent=2):
+def _run_smart_sync_job(operation, progress=None, minimum_percent=2, target_label=''):
   state = SmartSyncProgress()
   started_at = time.monotonic()
   last_update = [0.0]
@@ -2363,7 +2363,8 @@ def _run_smart_sync_job(operation, progress=None, minimum_percent=2):
         detail = _smart_sync_status(33329, elapsed)
       else:
         detail = _smart_sync_status(33324, int(completed), int(total), elapsed)
-    _progress_update(progress, max(minimum_percent, percent), message, detail)
+    heading = ('SmartSync: %s' % target_label) if target_label else 'SmartSync'
+    _progress_update(progress, max(minimum_percent, percent), heading + ' — ' + message, detail)
     _keep_translation_awake()
   _poll(force=True)
   job = CancellableJob(lambda cancel_event: operation(state.report, cancel_event)).start()
@@ -2393,6 +2394,7 @@ def _run_smart_sync_local(reference_path, target_path, progress=None, prefer_sim
       reference_path, target_path, report, cancel_event, prefer_simple_alignment, sample_windows
     ),
     progress,
+    target_label=_language_display_name(_detect_language_from_filename(target_path)) if _detect_language_from_filename(target_path) else '',
   )
 
 
@@ -4059,7 +4061,7 @@ def _download_result_detail_label(result):
   sync_tier = _as_text(result.get('sync_tier', 'unknown')).lower()
   sync_hint = _sync_tier_hint(sync_tier)
   hi_label = ' [HI]' if result.get('hearing_impaired') else ''
-  return '[COLOR gray]%s %s[/COLOR]%s' % (sync_hint, release_name, hi_label)
+  return '[COLOR gray]%s %s[/COLOR]%s' % (sync_hint, _build_compact_display_name(release_name, 76, 30), hi_label)
 
 def _language_flag_label(language_code):
   code = _canonicalize_language_code(language_code)
@@ -4156,10 +4158,10 @@ def _sync_tier_inline_label(sync_tier):
 def _sync_tier_text(sync_tier):
   tier = _as_text(sync_tier).lower()
   if tier == 'exact':
-    return 'SYNC'
+    return 'File match'
   if tier == 'likely':
-    return 'LIKELY'
-  return __language__(33305)
+    return 'Likely match'
+  return 'Timing unknown'
 
 def _compact_release_traits_label(release_name):
   traits = _release_traits_label(release_name)
@@ -4174,7 +4176,7 @@ def _build_download_window_listitem(result):
   release_name = _as_text(result.get('release_name', '')).strip()
   if not release_name:
     release_name = 'subtitle'
-  release_display = release_name.replace('.', ' ').replace('_', ' ')
+  release_display = _build_compact_display_name(release_name, 76, 30)
 
   language_code = _canonicalize_language_code(result.get('language', '')) or 'unk'
   language_name = _language_display_name(language_code)
@@ -4903,8 +4905,15 @@ def _write_download_payload_to_target(context, language_code, selected_result, v
     _progress_update(progress, 65, 'Preparing downloaded subtitles...')
     if progress is not None and progress.iscanceled():
       raise JobCancelled()
-    if validate_candidate is not None and not validate_candidate(temp_subtitle):
-      return ''
+    if validate_candidate is not None:
+      try:
+        if not validate_candidate(temp_subtitle):
+          return ''
+      except JobCancelled:
+        raise
+      except Exception as exc:
+        _log('download timing check failed: %s' % exc, LOG_WARNING)
+        raise RuntimeError('Timing check failed. Try another subtitle.') from exc
     # A timing check owns its own dialog and can replace the download dialog.
     if validate_candidate is None:
       _progress_update(progress, 85, 'Saving downloaded subtitles...')
@@ -4913,6 +4922,8 @@ def _write_download_payload_to_target(context, language_code, selected_result, v
   except JobCancelled:
     raise
   except Exception as exc:
+    if str(exc).startswith('Timing check failed.'):
+      raise
     _log('download target write failed: path=%s error=%s' % (target_path, exc), LOG_WARNING)
     raise RuntimeError(__language__(33180))
   finally:
@@ -5501,7 +5512,7 @@ def _download_lucky_selected_candidate(video_dir, video_basename, slot, selected
 def _offer_lucky_recovery_actions(missing_text):
   missing_label = _as_text(missing_text).strip() or 'subtitle'
   selected = __msg_box__.select(
-    __language__(33297) % (missing_label),
+    'Could not prepare %s. What next?' % missing_label,
     [
       __language__(33298),
       __language__(33299),
@@ -5568,6 +5579,42 @@ def _find_embedded_english_reference():
       result, ' (%d quick samples)' % len(windows) if windows else ''
     ), LOG_INFO)
   return result
+
+
+def _extract_full_embedded_english():
+  from resources.lib.embedded_subtitles import extract_full_english
+  video = _current_video_file_path()
+  progress = _create_lucky_progress()
+  state = [(0, 'Preparing English subtitle...', '')]
+  started = time.monotonic()
+  def report(percent, message, detail=''):
+    state[0] = (percent, message, detail)
+  def poll():
+    percent, message, detail = state[0]
+    elapsed = '%ds elapsed' % int(time.monotonic() - started)
+    _progress_update(progress, percent, message, '%s | %s' % (detail, elapsed) if detail else elapsed)
+    _keep_translation_awake()
+  try:
+    tools = xbmcvfs.translatePath('special://home/addons/tools.ffmpeg-tools/bin')
+    job = CancellableJob(lambda cancel_event: extract_full_english(
+      video, os.path.join(__profile__, 'embedded_references'), tools, cancel_event, report
+    )).start()
+    return _wait_for_network_job(job, progress, __language__(33072), on_poll=poll)
+  except JobCancelled:
+    return ''
+  except Exception as exc:
+    _log('full embedded subtitle extraction failed: %s' % exc, LOG_WARNING)
+    __msg_box__.ok(__scriptname__, 'Could not extract the English subtitle: %s' % exc)
+    return ''
+  finally:
+    _close_progress(progress)
+
+
+def _complete_embedded_subtitle(path):
+  if (path and os.path.dirname(path) == os.path.join(__profile__, 'embedded_references')
+      and path.endswith('.en.srt') and not path.endswith('.full.en.srt')):
+    return _extract_full_embedded_english()
+  return path
 
 
 def _find_lucky_english_reference(
@@ -6220,6 +6267,9 @@ def _prepare_and_merge_subtitles(subs, preserve_timing=False):
   merged_temp = ''
   try:
     for sub in subs:
+      sub = _complete_embedded_subtitle(sub)
+      if not sub:
+        raise RuntimeError('Embedded subtitle extraction was cancelled or failed.')
       # Python can fail to read subtitles from special Kodi locations (for example smb://).
       # Copy each selected subtitle to a local temporary file first.
       subtemp = os.path.join(__temp__, "%s" % (str(uuid.uuid4())))
@@ -6540,28 +6590,21 @@ def _notify_lucky_missing_language_subtitles(language_label):
   _notify("Couldn't find any %s subtitles." % (label), NOTIFY_INFO, timeout=5500)
 
 def _build_lucky_single_result_summary(slot, english_preview_tested=False, english_preview_in_sync=False, smartsync_applied=False, overall_success=True):
-  lines = []
-  if english_preview_tested:
-    lines.append('English preview: %s' % ('Success' if english_preview_in_sync else 'Failed'))
-  lines.append('%s subtitle: %s' % (_lucky_slot_label(slot), 'Success' if (slot or {}).get('path') else 'Failed'))
-  if smartsync_applied:
-    lines.append('SmartSync: Success')
-  lines.append('Lucky flow: %s' % ('Success' if overall_success else 'Failed'))
-  return lines
+  return _build_lucky_dual_result_summary([slot], english_preview_tested, english_preview_in_sync, smartsync_applied, overall_success)
 
 def _build_lucky_dual_result_summary(slots, english_preview_tested=False, english_preview_in_sync=False, smartsync_applied=False, overall_success=True):
-  lines = []
-  if english_preview_tested:
-    lines.append('English preview: %s' % ('Success' if english_preview_in_sync else 'Failed'))
-  for slot in slots or []:
-    timing_labels = {'synced': 'Synchronized', 'aligned': 'Already aligned', 'confirmed': 'Timing confirmed',
-                     'unverified': 'Timing unverified'}
-    result = timing_labels.get(slot.get('timing'), 'Success') if slot.get('path') else 'Failed'
-    lines.append('%s subtitle: %s' % (_lucky_slot_label(slot), result))
-  if smartsync_applied:
-    lines.append('SmartSync: Success')
-  lines.append('Lucky flow: %s' % ('Success' if overall_success else 'Failed'))
-  return lines
+  slots = slots or []
+  missing = [_lucky_slot_label(slot) for slot in slots if not slot.get('path')]
+  uncertain = [_lucky_slot_label(slot) for slot in slots if slot.get('path') and slot.get('timing') in ('unverified', 'wrong_language')]
+  if overall_success and not missing:
+    line = ' + '.join(_lucky_slot_label(slot) for slot in slots) + ' subtitles ready.'
+    if uncertain:
+      return [line, 'Timing not verified: %s.' % ', '.join(uncertain)]
+    return [line]
+  if missing:
+    return ['Could not prepare: %s.' % ', '.join(missing), 'Search again or choose another subtitle.']
+  return ['Could not finish loading subtitles.', 'Try again or choose another subtitle.']
+
 
 def _pause_lucky_background_playback():
   player = xbmc.Player()
@@ -7137,6 +7180,9 @@ def _recover_lucky_subtitles(slots, video_dir, video_basename, reference_path, t
 
 def _finalize_lucky_single_display(subtitle_path, video_dir, smart_sync_temp_files):
   """Activate one acquired subtitle; kept separate from dual presentation."""
+  if not subtitle_path:
+    return False
+  subtitle_path = _complete_embedded_subtitle(subtitle_path)
   if not subtitle_path:
     return False
   _remember_last_used_dir(os.path.dirname(subtitle_path) or video_dir)
@@ -7799,16 +7845,9 @@ def _acquire_lucky_subtitles(slots):
     exc_text = _as_text(exc)
     if isinstance(exc, JobCancelled) or exc_text == lucky_cancel_token:
       _cleanup_lucky_temp_sync_files(smart_sync_temp_files)
-      _show_lucky_center_summary(
-        __language__(33230),
-        _build_lucky_dual_result_summary(
-          slots,
-          english_preview_tested=english_preview_tested,
-          english_preview_in_sync=english_preview_confirmed_sync,
-          smartsync_applied=smartsync_applied_any,
-          overall_success=False
-        )
-      )
+      _close_progress(progress)
+      progress = None
+      _show_lucky_center_summary(__language__(33230), ['Subtitle search cancelled.'])
       return
     if exc_text == lucky_timeout_token:
       _cleanup_lucky_temp_sync_files(smart_sync_temp_files)
@@ -8004,26 +8043,31 @@ def _run_change_subtitle_pair_action():
     if path.lower().endswith('..srt'):
       continue
     code = _detect_language_from_filename(path) or _detect_language_from_content(path) or 'unk'
-    label = ('%s (SmartSync)' % _language_display_name(code)) if path in corrected else _build_compact_display_name(os.path.basename(path), 40, 16)
-    entries.append({'path': path, 'code': code, 'label': label})
+    entries.append({'path': path, 'code': code, 'language': _language_display_name(code), 'synced': path in corrected})
   embedded = _find_embedded_english_reference()
   if embedded:
-    entries.append({'path': embedded, 'code': 'en', 'label': 'English (embedded)'})
+    entries.append({'path': embedded, 'code': 'en', 'language': _language_display_name('en'), 'embedded': True})
 
   pairs = build_subtitle_pairs(entries, (
     _parse_language_code('preferred_language_1'),
     _parse_language_code('preferred_language_2'),
   ))
-  if not entries:
-    _notify('No subtitle tracks found for this video.', NOTIFY_WARNING)
-    return
-
-  options = ['[%s] %s + [%s] %s' % (first['code'].upper(), first['label'], second['code'].upper(), second['label'])
-             for first, second in pairs]
-  options.extend('Watch with %s only - %s' % (_language_display_name(item['code']), item['label']) for item in entries)
+  for entry, label in zip(entries, build_choice_labels(entries, video_basename)):
+    entry['label'] = label
+  options = ['%s + %s' % (first['label'], second['label']) for first, second in pairs]
+  options.extend('%s only' % item['label'] for item in entries)
+  if embedded:
+    options.append('Extract English from video')
+  options.append('Search subtitles online')
   selected = __msg_box__.select('Choose subtitles for this video', options)
   if selected is None or not 0 <= selected < len(options):
     return
+  if selected >= len(pairs) + len(entries):
+    if embedded and selected == len(pairs) + len(entries):
+      if _extract_full_embedded_english():
+        return _run_change_subtitle_pair_action()
+      return
+    return _run_manual_download_action()
   if selected >= len(pairs):
     return _finalize_lucky_single_display(entries[selected - len(pairs)]['path'], video_dir, [])
   first, second = pairs[selected]

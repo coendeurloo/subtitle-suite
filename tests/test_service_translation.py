@@ -554,6 +554,5 @@ class ChangeSubtitlePairActionTests(unittest.TestCase):
       for name, value in originals.items():
         setattr(service, name, value)
 
-    self.assertIn('[NL]', selected_options[0][1])
-    self.assertIn('[EN]', selected_options[0][1])
+    self.assertEqual('NL + EN', selected_options[0][1])
     self.assertEqual([('/films/Movie.2024.nl.srt', '/films/Movie.2024.en.srt')], finalized)

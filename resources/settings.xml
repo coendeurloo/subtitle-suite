@@ -11,6 +11,23 @@
         <setting label="33053" type="text" enable="false"/>
     </category>
 
+    <category label="33230">
+        <setting id="lucky_single_language" type="labelenum" label="33276" default="Disabled" subsetting="true" values="Disabled|Afrikaans (af)|Albanian (sq)|Arabic (ar)|Armenian (hy)|Azerbaijani (az)|Basque (eu)|Belarusian (be)|Bengali (bn)|Bosnian (bs)|Bulgarian (bg)|Catalan (ca)|Chinese (zh)|Croatian (hr)|Czech (cs)|Danish (da)|Dutch (nl)|English (en)|Estonian (et)|Finnish (fi)|French (fr)|Galician (gl)|Georgian (ka)|German (de)|Greek (el)|Hebrew (he)|Hindi (hi)|Hungarian (hu)|Icelandic (is)|Indonesian (id)|Irish (ga)|Italian (it)|Japanese (ja)|Kazakh (kk)|Korean (ko)|Latvian (lv)|Lithuanian (lt)|Macedonian (mk)|Malay (ms)|Norwegian (no)|Persian (fa)|Polish (pl)|Portuguese (pt)|Romanian (ro)|Russian (ru)|Serbian (sr)|Slovak (sk)|Slovenian (sl)|Spanish (es)|Swedish (sv)|Tamil (ta)|Thai (th)|Turkish (tr)|Ukrainian (uk)|Urdu (ur)|Vietnamese (vi)|Welsh (cy)"/>
+        <setting label="33278" type="text" enable="false"/>
+        <setting type="lsep"/>
+        <setting id="lucky_enable_download" type="bool" label="33231" default="true" subsetting="true"/>
+        <setting id="lucky_enable_smartsync" type="bool" label="33232" default="true" subsetting="true"/>
+        <setting id="lucky_allow_english_likely" type="bool" label="33233" default="true" subsetting="true"/>
+        <setting id="lucky_enable_ai_translate" type="bool" label="33234" default="true" subsetting="true"/>
+        <setting id="lucky_prompt_english_test" type="bool" label="33257" default="true" subsetting="true"/>
+        <setting id="lucky_strict_english_preview" type="bool" label="33310" default="true" subsetting="true"/>
+    </category>
+
+    <category label="33048">
+        <setting id="subtitle_locations" type="labelenum" label="32517" default="32507" subsetting="true" lvalues="32507|32508|32509"/>
+        <setting id="dualsub_swap" type="bool" label="32525" default="false" subsetting="true"/>
+    </category>
+
     <category label="33163">
         <setting id="enable_subtitle_download" type="bool" label="33164" default="true" subsetting="true"/>
         <setting id="download_auto_on_missing" type="bool" label="33165" default="true" subsetting="true"/>
@@ -35,18 +52,6 @@
         <setting id="openai_api_key" type="text" label="33060" option="hidden" default="" subsetting="true"/>
         <setting id="openai_model" type="text" label="33061" default="gpt-4.1-mini" subsetting="true"/>
         <setting label="33063" type="text" enable="false"/>
-    </category>
-
-    <category label="33230">
-        <setting id="lucky_single_language" type="labelenum" label="33276" default="Disabled" subsetting="true" values="Disabled|Afrikaans (af)|Albanian (sq)|Arabic (ar)|Armenian (hy)|Azerbaijani (az)|Basque (eu)|Belarusian (be)|Bengali (bn)|Bosnian (bs)|Bulgarian (bg)|Catalan (ca)|Chinese (zh)|Croatian (hr)|Czech (cs)|Danish (da)|Dutch (nl)|English (en)|Estonian (et)|Finnish (fi)|French (fr)|Galician (gl)|Georgian (ka)|German (de)|Greek (el)|Hebrew (he)|Hindi (hi)|Hungarian (hu)|Icelandic (is)|Indonesian (id)|Irish (ga)|Italian (it)|Japanese (ja)|Kazakh (kk)|Korean (ko)|Latvian (lv)|Lithuanian (lt)|Macedonian (mk)|Malay (ms)|Norwegian (no)|Persian (fa)|Polish (pl)|Portuguese (pt)|Romanian (ro)|Russian (ru)|Serbian (sr)|Slovak (sk)|Slovenian (sl)|Spanish (es)|Swedish (sv)|Tamil (ta)|Thai (th)|Turkish (tr)|Ukrainian (uk)|Urdu (ur)|Vietnamese (vi)|Welsh (cy)"/>
-        <setting label="33278" type="text" enable="false"/>
-        <setting type="lsep"/>
-        <setting id="lucky_enable_download" type="bool" label="33231" default="true" subsetting="true"/>
-        <setting id="lucky_enable_smartsync" type="bool" label="33232" default="true" subsetting="true"/>
-        <setting id="lucky_allow_english_likely" type="bool" label="33233" default="true" subsetting="true"/>
-        <setting id="lucky_enable_ai_translate" type="bool" label="33234" default="true" subsetting="true"/>
-        <setting id="lucky_prompt_english_test" type="bool" label="33257" default="true" subsetting="true"/>
-        <setting id="lucky_strict_english_preview" type="bool" label="33310" default="true" subsetting="true"/>
     </category>
 
     <category label="33047">
@@ -76,11 +81,6 @@
         <setting id="autoShft" type="bool" label="32520" default="true"/>
         <setting id="autoShftAmt" type="number" label="32521" default="500" subsetting="true" enable="eq(-1,true)"/>
         <setting label="32522" type="text" enable="false"/>
-    </category>
-
-    <category label="33048">
-        <setting id="subtitle_locations" type="labelenum" label="32517" default="32507" subsetting="true" lvalues="32507|32508|32509"/>
-        <setting id="dualsub_swap" type="bool" label="32525" default="false" subsetting="true"/>
     </category>
 
     <category label="33050">

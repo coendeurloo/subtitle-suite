@@ -1138,12 +1138,7 @@ def sync_local_sampled_reference(reference_subs, target_subs, sample_windows_ms,
         if any(event.end > start and event.start < end for start, end in windows)
     ]
     if len(_subtitle_points(reference_subs)) < 8 or len(_subtitle_points(sampled_target)) < 8:
-        return sync_local(
-            reference_subs, sampled_target,
-            enable_frame_rate_correction=enable_frame_rate_correction,
-            progress_callback=progress_callback, cancel_event=cancel_event,
-            prefer_simple_alignment=prefer_simple_alignment,
-        )
+        raise RuntimeError('Not enough subtitle lines in sampled reference for reliable synchronization')
 
     result = sync_local(
         reference_subs, sampled_target,
@@ -1153,15 +1148,14 @@ def sync_local_sampled_reference(reference_subs, target_subs, sample_windows_ms,
     )
     knots = result.get('knots') or []
     if not knots:
-        result['sampled_target_cues'] = len(sampled_target.events)
-        return result
+        raise RuntimeError('Sampled synchronization produced no timing correction')
 
     if cancel_event is not None and cancel_event.is_set():
         raise JobCancelled()
     full_target = target_subs
     if result.get('fps_applied'):
         full_target = _scale_subtitle_timings(target_subs, 1.0 / float(result.get('fps_ratio', 1.0)))
-    synced_full = _apply_knots(full_target, knots, progress_callback, cancel_event, stage='apply_full')
+    synced_full = _apply_knots(full_target, knots, progress_callback, cancel_event, stage='adjust')
 
     if result.get('trimmed_opening_cues'):
         reference_points = _subtitle_points(reference_subs)

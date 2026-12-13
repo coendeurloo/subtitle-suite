@@ -95,3 +95,37 @@ def build_subtitle_pairs(entries, preferred_codes=()):
                 continue
             pairs.append((first, second))
     return pairs
+
+
+
+def build_choice_labels(entries, video_basename):
+    """Use short language names, adding only what distinguishes variants."""
+    counts = {}
+    for item in entries:
+        code = item.get('code', 'unk')
+        counts[code] = counts.get(code, 0) + 1
+    labels = []
+    for item in entries:
+        label = item['language']
+        if counts[item.get('code', 'unk')] > 1:
+            if item.get('embedded'):
+                detail = 'embedded'
+            elif item.get('synced'):
+                detail = 'SmartSync'
+            else:
+                name = os.path.basename(item['path'])
+                prefix = video_basename or ''
+                if prefix and name.lower().startswith(prefix.lower()):
+                    name = name[len(prefix):].lstrip(' ._-') or name
+                name = re.sub(r'(?i)\.srt$', '', name)
+                detail = name if len(name) <= 23 else name[:10] + '…' + name[-12:]
+            label += ' (%s)' % detail
+        labels.append(label)
+    # Even truncated names must remain distinguishable and map to the right file.
+    totals = {label: labels.count(label) for label in labels}
+    seen = {}
+    for index, label in enumerate(labels):
+        if totals[label] > 1:
+            seen[label] = seen.get(label, 0) + 1
+            labels[index] = '%s #%d' % (label, seen[label])
+    return labels

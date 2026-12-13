@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.9.29 — 2026-12-13
+
+- Fixed a SmartSync error that could stop Dutch or Russian subtitles from being synchronized.
+- Fixed the timing of English subtitle samples taken from a video.
+- Choose subtitle pairs using short language names. Extract the full English subtitle from the video or search online.
+- When you choose embedded English for playback, the full subtitle is used and saved for next time.
+- I Feel Lucky messages, search results and progress screens are easier to understand.
+- Common settings are easier to find.
+
+
 ## 2.9.28 — 2026-12-10
 
 - I Feel Lucky now uses an English subtitle inside the video as its timing reference. It skips the timing check question for that embedded track.

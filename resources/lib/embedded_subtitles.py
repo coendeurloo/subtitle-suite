@@ -16,7 +16,7 @@ from . import pysubs2
 
 
 TEXT_CODECS = {'subrip', 'ass', 'ssa', 'mov_text', 'webvtt', 'text'}
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def _run(command, timeout, cancel_event, progress_callback=None):
@@ -205,21 +205,21 @@ def extract_english_reference(video_path, cache_dir, tools_dir='', cancel_event=
                    'Reading embedded English subtitle samples...',
                    'Sample %d of %d' % (index + 1, total_windows))
             command = [
-                ffmpeg, '-v', 'error', '-nostdin', '-ss', '%.3f' % (start_ms / 1000.0),
-                '-i', video_path, '-t', '%.3f' % ((end_ms - start_ms) / 1000.0),
+                ffmpeg, '-v', 'error', '-nostdin', '-copyts', '-ss', '%.3f' % (start_ms / 1000.0),
+                '-i', video_path, '-to', '%.3f' % (end_ms / 1000.0),
                 '-map', '0:%d' % int(stream['index']),
             ]
             command += ['-c:s', 'copy' if stream.get('codec_name') == 'subrip' else 'srt',
                         '-f', 'srt', '-y', temporary]
             _run(command, 20, cancel_event)
+            if not os.path.getsize(temporary):
+                continue
             sample = pysubs2.load(temporary, encoding='utf-8-sig')
-            events = [event for event in sample.events if event.plaintext.strip()]
+            events = [event for event in sample.events if event.plaintext.strip()
+                      and event.end > start_ms and event.start < end_ms]
             if len(events) >= 3:
                 for event in events:
-                    shifted = copy.deepcopy(event)
-                    shifted.start += start_ms
-                    shifted.end += start_ms
-                    subtitles.events.append(shifted)
+                    subtitles.events.append(copy.deepcopy(event))
                 used_windows.append([start_ms, end_ms])
         except JobCancelled:
             raise
@@ -261,3 +261,60 @@ def extract_english_reference(video_path, cache_dir, tools_dir='', cancel_event=
     report(100, 'Embedded English samples ready. Syncing external subtitles next.')
     details = _result(output, True, used_windows)
     return details if return_details else output
+
+
+def extract_full_english(video_path, cache_dir, tools_dir='', cancel_event=None, progress_callback=None):
+    """Extract the complete selected English text stream for playback."""
+    if not os.path.isfile(video_path):
+        raise RuntimeError('Video file is not accessible for subtitle extraction.')
+    ffmpeg = shutil.which('ffmpeg') or os.path.join(tools_dir, 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
+    ffprobe = os.path.join(os.path.dirname(ffmpeg), 'ffprobe.exe' if os.name == 'nt' else 'ffprobe')
+    if not os.path.isfile(ffprobe):
+        ffprobe = shutil.which('ffprobe')
+    if not os.path.isfile(ffmpeg) or not ffprobe:
+        raise RuntimeError('FFmpeg tools are required to extract subtitles.')
+    stat = os.stat(video_path)
+    key = hashlib.sha256(json.dumps(['full-english-v1', os.path.realpath(video_path), stat.st_size, stat.st_mtime_ns]).encode('utf-8')).hexdigest()
+    os.makedirs(cache_dir, exist_ok=True)
+    output = os.path.join(cache_dir, key + '.full.en.srt')
+    if os.path.isfile(output) and os.path.getsize(output) > 0:
+        if progress_callback:
+            progress_callback(100, 'Using saved English subtitles.', '')
+        return output
+    if progress_callback:
+        progress_callback(5, 'Finding the English subtitle in the video...', '')
+    probe = json.loads(_run([ffprobe, '-v', 'error', '-select_streams', 's', '-show_streams', '-show_format', '-of', 'json', video_path], 15, cancel_event))
+    streams = _english_streams(probe.get('streams', []))
+    if not streams:
+        raise RuntimeError('No supported English text subtitle found in this video.')
+    stream = streams[0]
+    try:
+        duration = float(probe.get('format', {}).get('duration', 0))
+    except (TypeError, ValueError):
+        duration = 0
+    temp = output + '.' + uuid.uuid4().hex + '.srt'
+    try:
+        if progress_callback:
+            progress_callback(10, 'Extracting the complete English subtitle...', 'Large videos can take a while.')
+        command = [ffmpeg, '-v', 'error', '-nostdin', '-progress', 'pipe:1', '-nostats', '-copyts', '-i', video_path, '-map', '0:%d' % int(stream['index']),
+                   '-c:s', 'copy' if stream.get('codec_name') == 'subrip' else 'srt', '-f', 'srt', '-y', temp]
+        def extraction_progress(data):
+            if not progress_callback or duration <= 0:
+                return
+            times = re.findall(rb'(?:^|\n)out_time_us=(\d+)', data)
+            if times:
+                fraction = max(0.0, min(1.0, int(times[-1]) / 1000000.0 / duration))
+                progress_callback(10 + int(85 * fraction), 'Extracting English from the video...', '%d%% of video read' % int(100 * fraction))
+        _run(command, 1800, cancel_event, extraction_progress)
+        if not os.path.isfile(temp) or os.path.getsize(temp) == 0:
+            raise RuntimeError('The embedded subtitle was empty.')
+        parsed = pysubs2.load(temp, encoding='utf-8-sig')
+        if not parsed.events:
+            raise RuntimeError('The embedded subtitle had no readable lines.')
+        os.replace(temp, output)
+        if progress_callback:
+            progress_callback(100, 'English subtitle ready.', '')
+        return output
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
